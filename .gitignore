@@ -1,0 +1,10 @@
+# Build outputs and machine-local state — never committed.
+jni-bridge/target/
+jni-bridge/android-libs/
+app/app/build/
+app/build/
+app/app/src/main/jniLibs/
+app/local.properties
+toolchain/
+*.apk
+orien-src/target/

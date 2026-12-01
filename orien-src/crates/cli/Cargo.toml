@@ -1,0 +1,28 @@
+[package]
+name = "orien-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "orien"
+path = "src/main.rs"
+
+[dependencies]
+getrandom.workspace = true
+orien-crypto.workspace = true
+orien-ledger = { workspace = true, features = ["randomx"] }
+orien-net.workspace = true
+anyhow.workspace = true
+borsh.workspace = true
+clap.workspace = true
+hex.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+# Touch ID for wallets Orien Wallet locks with it: see src/touchid.rs.
+[target.'cfg(target_os = "macos")'.dependencies]
+robius-authentication = "0.3"
+security-framework = "3"

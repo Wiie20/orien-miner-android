@@ -1,0 +1,29 @@
+[package]
+name = "orien-miner-bridge"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "JNI bridge between the Orien Miner Android app (Kotlin) and the official orien-net mining library. Standalone companion to the Orien Wallet bridge; contains no wallet code and no secrets — mining needs only a public address."
+
+[lib]
+name = "orien_miner_bridge"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "miner-harness"
+path = "src/main.rs"
+
+[dependencies]
+jni = "0.21"
+serde_json = "1"
+# The mining combo: DEFAULT features, i.e. RandomX is ON — the exact
+# opposite of the wallet bridge, which turns it off. This is the same
+# official orien-net library the desktop `orien mine` links.
+orien-net = { path = "../orien-src/crates/net" }
+orien-ledger = { path = "../orien-src/crates/ledger" }
+orien-crypto = { path = "../orien-src/crates/crypto" }
+
+[profile.release]
+# Matches orien's own release choices (and the wallet bridge's).
+lto = "thin"
+codegen-units = 1

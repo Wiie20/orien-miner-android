@@ -1,0 +1,6 @@
+# Cross-compile config for aarch64-linux-android (API 26 = the app's minSdk).
+# The NDK is the one laid out manually under the wallet project's toolchain/
+# (shared build infrastructure on this VM; see ../README.md).
+[target.aarch64-linux-android]
+linker = "/home/hatch/workspace/orien-wallet-apk/toolchain/android-ndk-r27b/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+ar = "/home/hatch/workspace/orien-wallet-apk/toolchain/android-ndk-r27b/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"

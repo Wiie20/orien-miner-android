@@ -1,0 +1,26 @@
+{
+  "app": {
+    "windows": [
+      {
+        "title": "Orien Wallet",
+        "visible": false,
+        "backgroundThrottling": "disabled",
+        "width": 1200,
+        "height": 800,
+        "resizable": true,
+        "theme": "Dark",
+        "minWidth": 719,
+        "minHeight": 720,
+        "decorations": false,
+        "shadow": true
+      }
+    ]
+  },
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

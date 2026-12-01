@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Notification small icon: a pick over the Orien horizon sun.
+     Single-colour silhouette, as notification icons require. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- pick head -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M3.2,6.6 C6.8,3.9 11,2.6 15.4,2.9 C12.9,4.1 10.4,5.9 8.3,8.2 L6.9,6.9 C5.6,6.6 4.3,6.5 3.2,6.6 Z" />
+    <!-- pick handle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M7.6,7.4 L9.2,5.8 L19.8,16.4 C20.3,16.9 20.3,17.7 19.8,18.2 L18.6,19.4 C18.1,19.9 17.3,19.9 16.8,19.4 Z" />
+    <!-- horizon sun -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M4,20.5 a4.5,4.5 0 0,1 9,0 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M2.5,21.4 h19 v1.1 h-19 Z" />
+</vector>

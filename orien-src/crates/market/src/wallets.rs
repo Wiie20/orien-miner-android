@@ -1,0 +1,551 @@
+//! What the marketplace asks the Orien network: whether an address typed
+//! on the website has ever held ORN (a mistyped one never has), and what
+//! came into an address.
+
+use anyhow::{Context, Result};
+use orien_ledger::{AccountId, Income};
+use crate::tokenomics::Tokenomics;
+use serde::Serialize;
+use orien_net::client::Client;
+use std::path::Path;
+use std::sync::Mutex;
+
+/// A payment that came in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Incoming {
+    pub from: AccountId,
+    pub amount: u64,
+    pub epoch: u64,
+}
+
+/// Something that came into an address, named by `key` so it is told about
+/// once: a payment, a locked payment claimed for it, or a mining reward.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credit {
+    pub key: String,
+    pub amount: u64,
+    pub epoch: u64,
+    /// A mining reward, rather than something someone sent.
+    pub mined: bool,
+}
+
+/// Where the marketplace learns what was paid to it.
+pub trait Payments: Send + Sync {
+    /// Payments, claimed locked payments and mining rewards to `to` from
+    /// epoch `from` on, final ones only, for notifications.
+    fn credits(&self, to: &AccountId, from: u64) -> Result<Vec<Credit>> {
+        Ok(self
+            .received(to, from)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| Credit {
+                key: format!("{}:{}:{i}", hex::encode(p.from.as_bytes()), p.epoch),
+                amount: p.amount,
+                epoch: p.epoch,
+                mined: false,
+            })
+            .collect())
+    }
+    /// The epoch the network is in now.
+    fn epoch(&self) -> Result<u64>;
+    /// Payments to `to` from epoch `from` on, final ones only.
+    fn received(&self, to: &AccountId, from: u64) -> Result<Vec<Incoming>>;
+    /// Whether `account` has ever held ORN or paid anything.
+    fn has_held(&self, account: &AccountId) -> Result<bool>;
+    /// The ORN `account` can spend now, in the smallest units.
+    fn spendable(&self, account: &AccountId) -> Result<u64>;
+    /// Fee for a regular payment of this amount.
+    fn payment_fee(&self, amount: u64) -> u64 {
+        orien_ledger::Fees::default().on(&orien_ledger::Kind::Payment, amount)
+    }
+    /// How the network is doing, for the founder's dashboard.
+    fn status(&self) -> Result<NetworkStatus>;
+    /// Where the ORN are, from the latest checkpoint.
+    fn tokenomics(&self) -> Result<Tokenomics>;
+    /// Up to `max` checkpoints from epoch `from` on, as each of this
+    /// epoch's validators hands them out (in seat order; None where one did
+    /// not answer), for the explorer.
+    fn checkpoints_each(&self, _from: u64, _max: u32) -> Vec<Option<Vec<orien_ledger::close::Decided>>> {
+        Vec::new()
+    }
+    /// The validators the genesis file names: the first epoch's.
+    fn launch_seats(&self) -> Vec<orien_ledger::Member> {
+        Vec::new()
+    }
+    /// An address as the network knows it, for the explorer.
+    fn lookup(&self, _id: &AccountId) -> Result<crate::explorer::Looked> {
+        anyhow::bail!("addresses cannot be looked up here")
+    }
+    /// What came into `account` from epoch `from` on, as the fullest
+    /// validator record has it, for the explorer's reward lists.
+    fn earnings(&self, _account: &AccountId, _from: u64) -> Option<orien_net::history::HistoryPage> {
+        None
+    }
+    /// Mining's rules: the first target, the math that judges `epoch`'s
+    /// shares, and whether the next epoch's target was set by a switch of
+    /// math rather than by the shares found.
+    fn work_rules(&self, _epoch: u64) -> Option<WorkRules> {
+        None
+    }
+    /// A locked payment proven directly on the Orien network by validators.
+    fn proven_lock(&self, _from: &AccountId, _seq: u64) -> Result<Option<orien_net::client::ProvenLock>> {
+        Ok(None)
+    }
+    /// Submits an open `Kind::Claim` on Orien using an ephemeral zero-balance
+    /// signing key. Pays only the lock's recorded payee (`to`).
+    fn claim_lock(&self, _from: &AccountId, _seq: u64, _to: &AccountId, _amount: u64, _secret: [u8; 32]) -> Result<()> {
+        anyhow::bail!("claiming Orien locks is not supported here")
+    }
+}
+
+/// Mining's rules for one epoch, for the explorer.
+#[derive(Clone, Debug)]
+pub struct WorkRules {
+    /// The target the very first epoch was mined at.
+    pub first_target: u64,
+    /// "Blake3" or "RandomX".
+    pub math: String,
+    /// The next epoch starts a new math, at a target set for it.
+    pub switches: bool,
+    /// How many work shares the epoch aims for.
+    pub wanted: u64,
+}
+
+/// One validator, as it answered (or did not).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ValidatorStatus {
+    pub endpoint: String,
+    pub up: bool,
+    pub name: String,
+    /// Its place in this epoch's list of validators.
+    pub seat: Option<u16>,
+    pub epoch: u64,
+    pub closing: bool,
+    pub accounts: u64,
+    pub certificates: u64,
+    /// Signing keys it has used of its key tree, and how many it has.
+    pub keys_used: u32,
+    pub keys_total: u32,
+}
+
+/// The network as a whole.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct NetworkStatus {
+    pub validators: Vec<ValidatorStatus>,
+    pub epoch: u64,
+    /// When the epoch under way began, in seconds since 1970.
+    pub epoch_started: u64,
+    pub epoch_seconds: u64,
+    /// Mining's target now, and the one its math started at (launch for
+    /// BLAKE3, the switch for RandomX): a lower target is harder.
+    pub target: Option<u64>,
+    pub first_target: u64,
+    /// "Blake3" or "RandomX".
+    pub math: String,
+}
+
+/// The live network, asked through its validators.
+pub struct Network {
+    client: Client,
+    epoch_seconds: u64,
+    first_target: u64,
+    start_time: u64,
+    cap: u64,
+    fees: orien_ledger::Fees,
+    /// The validators the genesis file names.
+    launch_seats: Vec<orien_ledger::Member>,
+    /// Worked out once per epoch: the snapshot only changes at a checkpoint.
+    tokenomics: Mutex<Option<Tokenomics>>,
+}
+
+impl Network {
+    pub fn open(genesis: &Path) -> Result<Network> {
+        let genesis = orien_net::keys::load_genesis(genesis).context("cannot read the genesis file")?;
+        Ok(Network {
+            client: Client::new(&genesis),
+            epoch_seconds: genesis.epoch_seconds,
+            first_target: genesis.first_target,
+            start_time: genesis.start_time,
+            cap: genesis.cap,
+            fees: genesis.fee,
+            launch_seats: orien_ledger::Committee::new(&genesis).members().to_vec(),
+            tokenomics: Mutex::new(None),
+        })
+    }
+}
+
+impl Payments for Network {
+    fn payment_fee(&self, amount: u64) -> u64 {
+        self.fees.on(&orien_ledger::Kind::Payment, amount)
+    }
+
+    fn epoch(&self) -> Result<u64> {
+        let epochs: Vec<u64> = self.client.info().into_iter().filter_map(|info| info.ok().map(|i| i.epoch)).collect();
+        epochs.into_iter().max().context("no validator answers")
+    }
+
+    fn received(&self, to: &AccountId, from: u64) -> Result<Vec<Incoming>> {
+        let mut found = Vec::new();
+        let mut next = Some(from);
+        // A few pages at most: a check looks back minutes, not months.
+        for _ in 0..5 {
+            let Some(at) = next else { break };
+            let page = self.client.history(to, at, 1000).context("no validator keeps history")?;
+            found.extend(
+                page.entries
+                    .iter()
+                    .filter(|entry| entry.income == Income::Payment)
+                    .filter_map(|entry| Some(Incoming { from: entry.counterparty?, amount: entry.amount, epoch: entry.epoch })),
+            );
+            next = page.next;
+        }
+        Ok(found)
+    }
+
+    fn credits(&self, to: &AccountId, from: u64) -> Result<Vec<Credit>> {
+        let page = self.client.history(to, from, 1000).context("no validator keeps history")?;
+        Ok(page
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.income, Income::Payment | Income::Claim | Income::Mining))
+            .map(|entry| Credit {
+                // The order behind it names it; anything without one, by
+                // what and when.
+                key: match entry.order {
+                    Some((from, seq)) => format!("{}:{seq}", hex::encode(from.as_bytes())),
+                    None => format!("{:?}:{}:{}", entry.income, entry.epoch, entry.amount),
+                },
+                amount: entry.amount,
+                epoch: entry.epoch,
+                mined: entry.income == Income::Mining,
+            })
+            .collect())
+    }
+
+    fn spendable(&self, account: &AccountId) -> Result<u64> {
+        let status = self.client.account(account, 0);
+        if status.views.iter().all(Option::is_none) {
+            anyhow::bail!("no validator answers");
+        }
+        let spendable = status.spendable.or(status.proven.as_ref().map(|a| a.balance)).unwrap_or(0);
+        Ok(u64::try_from(spendable.max(0)).unwrap_or(u64::MAX))
+    }
+
+    fn has_held(&self, account: &AccountId) -> Result<bool> {
+        let status = self.client.account(account, 0);
+        if status.views.iter().all(Option::is_none) {
+            anyhow::bail!("no validator answers");
+        }
+        let held = status.views.iter().flatten().any(|view| view.balance > 0 || view.seq > 0);
+        Ok(held || status.seq > 0 || status.proven.is_some())
+    }
+
+    fn proven_lock(&self, from: &AccountId, seq: u64) -> Result<Option<orien_net::client::ProvenLock>> {
+        Ok(self.client.proven_lock(from, seq))
+    }
+
+    fn claim_lock(&self, from: &AccountId, seq: u64, to: &AccountId, amount: u64, secret: [u8; 32]) -> Result<()> {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("randomness failed: {e}"))?;
+        let key0 = orien_crypto::ots::SecretKey::from_seed(seed);
+        let mut next_seed = [0u8; 32];
+        getrandom::fill(&mut next_seed).map_err(|e| anyhow::anyhow!("randomness failed: {e}"))?;
+        let next_key = orien_crypto::ots::SecretKey::from_seed(next_seed).commitment();
+        let spare = orien_crypto::Hash32([0u8; 32]);
+        let claimer = orien_ledger::address(&key0.commitment(), &spare);
+        let kind = orien_ledger::Kind::Claim { from: *from, seq, secret };
+        let order = orien_ledger::Order {
+            kind: kind.clone(),
+            from: claimer,
+            seq: 0,
+            to: *to,
+            amount,
+            max_fee: self.fees.on(&kind, amount),
+            next_key,
+            spare,
+        };
+        let network = *self.client.committee().network();
+        let digest = order.digest(&network);
+        let signed = orien_ledger::SignedOrder { signature: orien_ledger::Signature::Key(key0.sign(digest.as_bytes())), order };
+        self.client.pay(&signed, std::time::Duration::from_secs(60)).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(())
+    }
+
+    fn tokenomics(&self) -> Result<Tokenomics> {
+        let epoch = self.epoch()?;
+        if let Some(known) = self.tokenomics.lock().unwrap().as_ref().filter(|t| t.epoch == epoch) {
+            return Ok(known.clone());
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        // Any validator will do; the first that hands over the whole snapshot.
+        for endpoint in self.client.endpoints() {
+            let Some(bytes) = snapshot(&endpoint, epoch) else { continue };
+            let Ok(state) = orien_ledger::State::from_snapshot(&bytes, self.fees) else { continue };
+            let found = crate::tokenomics::of(&state, epoch, self.start_time, self.cap, now);
+            *self.tokenomics.lock().unwrap() = Some(found.clone());
+            return Ok(found);
+        }
+        anyhow::bail!("no validator handed over the state for epoch {epoch}")
+    }
+
+    fn checkpoints_each(&self, from: u64, max: u32) -> Vec<Option<Vec<orien_ledger::close::Decided>>> {
+        use orien_net::wire::{Request, Response};
+        let request = Request::Checkpoints { from, max };
+        std::thread::scope(|scope| {
+            let asks: Vec<_> = (0..self.client.validators())
+                .map(|index| {
+                    let request = &request;
+                    scope.spawn(move || match self.client.call(index, request) {
+                        Ok(Response::Checkpoints(found)) => Some(found),
+                        _ => None,
+                    })
+                })
+                .collect();
+            asks.into_iter().map(|ask| ask.join().ok().flatten()).collect()
+        })
+    }
+
+    fn launch_seats(&self) -> Vec<orien_ledger::Member> {
+        self.launch_seats.clone()
+    }
+
+    fn earnings(&self, account: &AccountId, from: u64) -> Option<orien_net::history::HistoryPage> {
+        self.client.history(account, from, 1000)
+    }
+
+    fn work_rules(&self, epoch: u64) -> Option<WorkRules> {
+        let rules = self.client.committee().work();
+        let math = rules.math(epoch);
+        Some(WorkRules {
+            first_target: if rules.randomx_from == 0 { rules.randomx_target } else { self.first_target },
+            math: format!("{math:?}"),
+            switches: rules.math(epoch + 1) != math,
+            wanted: rules.wanted(epoch),
+        })
+    }
+
+    fn lookup(&self, id: &AccountId) -> Result<crate::explorer::Looked> {
+        let status = self.client.account(id, 0);
+        if status.views.iter().all(Option::is_none) {
+            anyhow::bail!("no validator answers");
+        }
+        let proven = status.proven.as_ref();
+        let balance = status.spendable.or(proven.map(|account| account.balance)).unwrap_or(0);
+        let staked = proven.map_or(0, |account| account.staked);
+        let returning = proven.map_or(0, |account| {
+            account.unstaking + account.releases.iter().map(|(_, amount)| amount).sum::<u64>()
+        });
+        // Everything, oldest first, a page at a time: an hour's activity
+        // fits in a page for all but the busiest addresses.
+        let mut entries = Vec::new();
+        let mut next = Some(0);
+        let mut since = 0;
+        for _ in 0..10 {
+            let Some(at) = next else { break };
+            let Some(page) = self.client.activity(id, at, 1000).or_else(|| self.client.history(id, at, 1000)) else {
+                break;
+            };
+            since = page.since;
+            entries.extend(page.entries);
+            next = page.next;
+        }
+        Ok(crate::explorer::Looked { balance, staked, returning, payments_made: status.seq, entries, since })
+    }
+
+    fn status(&self) -> Result<NetworkStatus> {
+        let endpoints = self.client.endpoints();
+        let infos = self.client.info();
+        let epoch = infos.iter().flatten().map(|info| info.epoch).max().unwrap_or(0);
+        let epoch_started =
+            infos.iter().flatten().filter(|info| info.epoch == epoch).map(|info| info.epoch_started).max().unwrap_or(0);
+        let validators: Vec<ValidatorStatus> = infos
+            .into_iter()
+            .enumerate()
+            .map(|(index, info)| {
+                let endpoint = endpoints.get(index).cloned().unwrap_or_default();
+                match info {
+                    Ok(info) => ValidatorStatus {
+                        endpoint,
+                        up: true,
+                        name: info.name,
+                        seat: info.validator,
+                        epoch: info.epoch,
+                        closing: info.closing,
+                        accounts: info.accounts,
+                        certificates: info.certificates,
+                        keys_used: info.keys_used,
+                        keys_total: info.keys_total,
+                    },
+                    Err(_) => ValidatorStatus { endpoint, ..ValidatorStatus::default() },
+                }
+            })
+            .collect();
+        if validators.iter().all(|v| !v.up) {
+            anyhow::bail!("no validator answers");
+        }
+        let work = self.client.work();
+        let rules = self.client.committee().work();
+        let math = rules.math(epoch);
+        let first_target = if math == orien_ledger::work::Math::RandomX { rules.randomx_target } else { self.first_target };
+        Ok(NetworkStatus {
+            validators,
+            epoch,
+            epoch_started,
+            epoch_seconds: self.epoch_seconds,
+            target: work.map(|(_, _, target)| target),
+            first_target,
+            math: format!("{math:?}"),
+        })
+    }
+}
+
+/// The state at the start of `epoch`, as one validator keeps it.
+fn snapshot(endpoint: &str, epoch: u64) -> Option<Vec<u8>> {
+    use orien_net::wire::{Request, Response};
+    let mut bytes = Vec::new();
+    loop {
+        let request = Request::Snapshot { epoch, offset: bytes.len() as u64, max: 4 << 20 };
+        let Ok(Response::Snapshot(Some((piece, total)))) = orien_net::client::rpc(endpoint, &request, std::time::Duration::from_secs(20))
+        else {
+            return None;
+        };
+        if piece.is_empty() && (bytes.len() as u64) < total {
+            return None;
+        }
+        bytes.extend_from_slice(&piece);
+        if bytes.len() as u64 >= total {
+            return Some(bytes);
+        }
+    }
+}
+
+/// For tests: payments added by hand.
+#[derive(Default)]
+pub struct Fake {
+    pub epoch: Mutex<u64>,
+    pub payments: Mutex<Vec<(AccountId, Incoming)>>,
+    /// Accounts that hold ORN.
+    pub held: Mutex<Vec<AccountId>>,
+    /// Mining rewards: to whom, how much, in which epoch.
+    pub mined: Mutex<Vec<(AccountId, u64, u64)>>,
+    /// What accounts can spend; any other has plenty.
+    pub spendable: Mutex<Vec<(AccountId, u64)>>,
+    /// Settled payments by their order: (to, from, seq, amount).
+    pub orders: Mutex<Vec<(AccountId, AccountId, u64, u64)>>,
+    /// Proven ORN locks for tests: (from, seq, escrow).
+    pub locks: Mutex<Vec<(AccountId, u64, orien_ledger::Escrow)>>,
+    /// Claimed ORN locks recorded by `claim_lock`: (from, seq, to, amount, secret).
+    pub claimed_locks: Mutex<Vec<(AccountId, u64, AccountId, u64, [u8; 32])>>,
+}
+
+impl Payments for Fake {
+    fn epoch(&self) -> Result<u64> {
+        Ok(*self.epoch.lock().unwrap())
+    }
+
+    fn received(&self, to: &AccountId, from: u64) -> Result<Vec<Incoming>> {
+        let payments = self.payments.lock().unwrap();
+        Ok(payments.iter().filter(|(t, p)| t == to && p.epoch >= from).map(|(_, p)| p.clone()).collect())
+    }
+
+    fn credits(&self, to: &AccountId, from: u64) -> Result<Vec<Credit>> {
+        let mut credits: Vec<Credit> = self
+            .received(to, from)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| Credit { key: format!("paid:{}:{i}", p.epoch), amount: p.amount, epoch: p.epoch, mined: false })
+            .collect();
+        let mined = self.mined.lock().unwrap();
+        credits.extend(mined.iter().enumerate().filter(|(_, (t, _, epoch))| t == to && *epoch >= from).map(|(i, (_, amount, epoch))| Credit {
+            key: format!("mined:{epoch}:{i}"),
+            amount: *amount,
+            epoch: *epoch,
+            mined: true,
+        }));
+        // Payments named by their order, as the network names them.
+        credits.extend(self.orders.lock().unwrap().iter().filter(|(t, ..)| t == to).map(|(_, from, seq, amount)| Credit {
+            key: format!("{}:{seq}", hex::encode(from.as_bytes())),
+            amount: *amount,
+            epoch: 0,
+            mined: false,
+        }));
+        Ok(credits)
+    }
+
+    fn has_held(&self, account: &AccountId) -> Result<bool> {
+        Ok(self.held.lock().unwrap().contains(account))
+    }
+
+    fn spendable(&self, account: &AccountId) -> Result<u64> {
+        Ok(self.spendable.lock().unwrap().iter().find(|(a, _)| a == account).map_or(u64::MAX, |(_, n)| *n))
+    }
+
+    fn tokenomics(&self) -> Result<Tokenomics> {
+        anyhow::bail!("no snapshot in tests")
+    }
+
+    fn status(&self) -> Result<NetworkStatus> {
+        Ok(NetworkStatus { epoch: *self.epoch.lock().unwrap(), epoch_seconds: 3600, first_target: 1, ..NetworkStatus::default() })
+    }
+
+    fn proven_lock(&self, from: &AccountId, seq: u64) -> Result<Option<orien_net::client::ProvenLock>> {
+        let epoch = *self.epoch.lock().unwrap();
+        let claimed = self
+            .claimed_locks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(f, s, ..)| f == from && *s == seq)
+            .map(|(_, _, _, _, secret)| *secret);
+        let made = self
+            .locks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(f, s, _)| f == from && *s == seq)
+            .map(|(_, _, e)| e.clone());
+        if made.is_none() && claimed.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(orien_net::client::ProvenLock { epoch, made, secret: claimed }))
+    }
+
+    fn claim_lock(&self, from: &AccountId, seq: u64, to: &AccountId, amount: u64, secret: [u8; 32]) -> Result<()> {
+        let escrow = self
+            .locks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(f, s, _)| f == from && *s == seq)
+            .map(|(_, _, e)| e.clone())
+            .ok_or_else(|| anyhow::anyhow!("no such ORN lock"))?;
+        if escrow.to != *to || escrow.amount != amount {
+            anyhow::bail!("lock terms do not match");
+        }
+        if orien_ledger::types::lock_hash(&secret) != escrow.hash {
+            anyhow::bail!("wrong secret");
+        }
+        self.claimed_locks.lock().unwrap().push((*from, seq, *to, amount, secret));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asks the live network: `cargo test -p orien-market has_held_live -- --ignored`.
+    #[test]
+    #[ignore]
+    fn has_held_live() {
+        let genesis = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/public/network/genesis.json");
+        let network = Network::open(&genesis).unwrap();
+        let market: AccountId = "74fa1ab82c45ebeed539b03146243ddfc6f0ccb5163f45ea87d21692ba774b7a".parse().unwrap();
+        assert!(network.has_held(&market).unwrap(), "the marketplace's wallet has been paid");
+        let nobody: AccountId = "1234".repeat(16).parse().unwrap();
+        assert!(!network.has_held(&nobody).unwrap(), "a made-up address never held anything");
+        let t = network.tokenomics().unwrap();
+        println!("{}", serde_json::to_string_pretty(&t).unwrap());
+        assert!(t.released > 0 && t.holding > 0);
+    }
+}

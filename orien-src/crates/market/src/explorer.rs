@@ -1,0 +1,826 @@
+//! The explorer: what anyone can look up about the network, for the
+//! website's explorer pages. The network as it is now (validators, supply),
+//! each hourly checkpoint, and any address's balance and activity.
+//!
+//! For showing only. Checkpoints are taken as validators hand them out and
+//! kept in order: each must name the one before it, so a validator cannot
+//! slip in one that does not fit the chain. Wallets check signatures
+//! themselves and never rely on this.
+
+use crate::api::{App, Failure};
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use orien_ledger::{AccountId, Income};
+use orien_net::history::Received;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long the network's figures are kept before asking again, so a busy
+/// page never sends validators more than a few questions a minute.
+const FRESH: Duration = Duration::from_secs(15);
+/// How long an address's figures are kept.
+const FRESH_ADDRESS: Duration = Duration::from_secs(20);
+/// Most addresses kept at once.
+const MAX_ADDRESSES: usize = 2000;
+/// Checkpoints on the overview, newest first.
+const RECENT: usize = 24;
+/// Hours the network's hashrate is averaged over, and how far back to look
+/// for them.
+const HASHRATE_HOURS: usize = 6;
+const HASHRATE_LOOK_BACK: usize = 12;
+/// Checkpoints per page of the list.
+const PAGE: u64 = 50;
+/// Most activity entries shown for one address, newest first.
+const MAX_ENTRIES: usize = 500;
+
+/// An address as the network knows it.
+#[derive(Clone, Debug, Default)]
+pub struct Looked {
+    /// Spendable now.
+    pub balance: i128,
+    pub staked: u64,
+    /// Unstaked and on its way back.
+    pub returning: u64,
+    /// How many payments it has sent.
+    pub payments_made: u64,
+    /// Oldest first.
+    pub entries: Vec<Received>,
+    /// The first epoch the answering validator kept history for.
+    pub since: u64,
+}
+
+/// One hourly checkpoint.
+#[derive(Clone, Debug, Serialize)]
+pub struct Checkpoint {
+    pub epoch: u64,
+    /// When it was made, in seconds since 1970.
+    pub time: u64,
+    pub payments: u64,
+    /// New ORN released with it, in units.
+    pub released: String,
+    /// Which validators hold this very checkpoint, by seat, and how many
+    /// there were. The checkpoint keeps only the signatures it needed (more
+    /// than two thirds of the stake), so each validator is asked.
+    pub agreed: Vec<u16>,
+    pub of: usize,
+    /// The voting round it was settled in.
+    pub round: u32,
+    /// The root of every account's state after it, and its own digest.
+    pub state: String,
+    pub digest: String,
+    /// Validators named for the next epoch.
+    #[serde(skip)]
+    next: Vec<orien_ledger::Member>,
+    /// The next epoch's work target, which the shares found set.
+    #[serde(skip)]
+    target: u64,
+    #[serde(skip)]
+    digest_bytes: orien_crypto::Hash32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Validator {
+    pub seat: usize,
+    pub name: String,
+    pub up: bool,
+    /// The epoch it says it is in: behind the others when catching up.
+    pub epoch: u64,
+    /// Of the latest checkpoints (up to 24), how many it holds too.
+    pub agreed: usize,
+    pub of: usize,
+    pub stake: String,
+    /// The account behind its stake; none for the launch seats.
+    pub account: Option<String>,
+    /// Where it listens (host:port), as the network's seat list names it:
+    /// public, like the genesis file's addresses.
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Supply {
+    pub cap: String,
+    pub released: String,
+    pub per_hour: String,
+    pub in_wallets: String,
+    pub staked: String,
+    pub stakers: u64,
+    pub holding: u64,
+    pub holding_one: u64,
+    pub burned: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Overview {
+    pub epoch: u64,
+    pub epoch_started: u64,
+    pub epoch_seconds: u64,
+    pub mining: String,
+    pub validators: Vec<Validator>,
+    pub supply: Option<Supply>,
+    pub miners: Option<Miners>,
+    pub hashrate: Option<Hashrate>,
+    pub checkpoints: Vec<Checkpoint>,
+}
+
+/// The network's mining speed, estimated: tries a second, averaged over
+/// `hours` hours up to checkpoint `epoch`.
+#[derive(Clone, Debug, Serialize)]
+pub struct Hashrate {
+    pub epoch: u64,
+    pub per_second: f64,
+    pub hours: usize,
+}
+
+/// How many wallets were paid for mining, at the latest checkpoint whose
+/// rewards are gathered, and at least once in the day up to it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Miners {
+    pub epoch: u64,
+    pub last_hour: usize,
+    pub last_day: usize,
+    /// Checkpoints the day's figure covers: 24, or fewer where validators'
+    /// records start later.
+    pub hours: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Entry {
+    pub epoch: u64,
+    /// When its hour's checkpoint was made; none for the hour under way.
+    pub time: Option<u64>,
+    /// "received", "sent", "mined", "fees", "claimed", "refunded" or
+    /// "unstaked".
+    pub kind: &'static str,
+    pub amount: String,
+    pub counterparty: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Address {
+    pub address: String,
+    pub balance: String,
+    pub staked: String,
+    pub returning: String,
+    pub payments_made: u64,
+    /// Newest first.
+    pub activity: Vec<Entry>,
+    /// Whether older activity was left out.
+    pub more: bool,
+    /// Validators' records start at this checkpoint, made at `since_time`.
+    pub since: u64,
+    pub since_time: Option<u64>,
+}
+
+/// What the explorer has already asked the network.
+#[derive(Default)]
+pub struct Explorer {
+    overview: Mutex<Option<(Instant, Overview)>>,
+    checkpoints: Mutex<BTreeMap<u64, Checkpoint>>,
+    /// When validators missing from recent checkpoints were last asked again.
+    rechecked: Mutex<Option<Instant>>,
+    addresses: Mutex<HashMap<String, (Instant, Address)>>,
+    earned: Mutex<Earned>,
+}
+
+/// Every account's mining rewards and fee shares, by checkpoint, gathered
+/// from validators' records of what each account received. Nothing else
+/// keeps them: the work shares themselves are deleted once an hour closes.
+#[derive(Default)]
+struct Earned {
+    /// Each account has been asked about up to this epoch, not included.
+    asked: HashMap<AccountId, u64>,
+    /// By epoch: who got what.
+    by_epoch: BTreeMap<u64, Vec<(AccountId, Income, u64)>>,
+    /// The first checkpoint validators' records cover.
+    since: Option<u64>,
+    /// Gathered up to this checkpoint, included.
+    upto: Option<u64>,
+    /// The checkpoint each account first appeared in, as found.
+    first: HashMap<AccountId, u64>,
+    /// Accounts whose first checkpoint was found since they were last
+    /// handed out to be named.
+    unnamed: Vec<(AccountId, u64)>,
+}
+
+impl Earned {
+    /// The wallets paid for mining at the last checkpoint gathered and in
+    /// the 24 up to it.
+    fn miners(&self) -> Option<Miners> {
+        let upto = self.upto?;
+        let from = upto.saturating_sub(23).max(self.since?);
+        if from > upto {
+            return None;
+        }
+        let paid = |epoch: &u64| {
+            self.by_epoch.get(epoch).into_iter().flatten().filter(|(_, income, _)| *income == Income::Mining).map(|(id, _, _)| *id)
+        };
+        let last_hour: std::collections::HashSet<AccountId> = paid(&upto).collect();
+        let last_day: std::collections::HashSet<AccountId> = (from..=upto).flat_map(|epoch| paid(&epoch).collect::<Vec<_>>()).collect();
+        Some(Miners { epoch: upto, last_hour: last_hour.len(), last_day: last_day.len(), hours: upto - from + 1 })
+    }
+
+    /// Asks about every account for the checkpoints up to `latest` not asked
+    /// about yet.
+    fn gather(&mut self, payments: &dyn crate::wallets::Payments, latest: u64) -> anyhow::Result<()> {
+        if self.upto.is_some_and(|upto| upto >= latest) {
+            return Ok(());
+        }
+        let ids = payments.tokenomics()?.ids;
+        let asks: Vec<(AccountId, u64)> = ids.iter().map(|id| (*id, self.asked.get(id).copied().unwrap_or(0))).collect();
+        let found: Vec<Option<(u64, Vec<(u64, Income, u64)>, Option<u64>)>> = std::thread::scope(|scope| {
+            asks.chunks(asks.len().div_ceil(16).max(1))
+                .map(|chunk| scope.spawn(move || chunk.iter().map(|(id, from)| earnings(payments, id, *from, latest)).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flat_map(|ask| ask.join().unwrap_or_default())
+                .collect()
+        });
+        for ((id, _), answer) in asks.iter().zip(found) {
+            // An account no validator answered for is asked again next time.
+            let Some((since, entries, first)) = answer else { continue };
+            self.since = Some(self.since.map_or(since, |known| known.min(since)));
+            if let Some(first) = first
+                && !self.first.contains_key(id)
+            {
+                self.first.insert(*id, first);
+                self.unnamed.push((*id, first));
+            }
+            for (epoch, income, amount) in entries {
+                self.by_epoch.entry(epoch).or_default().push((*id, income, amount));
+            }
+            self.asked.insert(*id, latest + 1);
+        }
+        self.upto = Some(latest);
+        Ok(())
+    }
+}
+
+/// The network's hashrate, from the targets checkpoints set. Each hour's
+/// target moves the one before towards the shares wanted, by how many were
+/// found: so the shares found, times the tries each took on average, are
+/// the tries made that hour. Hours where the move hit its limit of four
+/// times (a validator restart losing shares, say) say only that the speed
+/// was beyond the limit, and are left out, as are hours where the math
+/// changes.
+fn hashrate(kept: &BTreeMap<u64, Checkpoint>, payments: &dyn crate::wallets::Payments, epoch_seconds: u64) -> Option<Hashrate> {
+    let latest = *kept.keys().next_back()?;
+    let math = payments.work_rules(latest)?.math;
+    let (mut tries, mut seconds, mut hours) = (0f64, 0f64, 0usize);
+    for (epoch, checkpoint) in kept.range(..=latest).rev().take(HASHRATE_LOOK_BACK) {
+        if hours == HASHRATE_HOURS {
+            break;
+        }
+        let Some(before) = epoch.checked_sub(1).and_then(|b| kept.get(&b)) else { break };
+        let (Some(rules), Some(after)) = (payments.work_rules(*epoch), payments.work_rules(epoch + 1)) else { break };
+        if rules.math != math || rules.switches {
+            continue;
+        }
+        let target = before.target as f64;
+        // The target the shares asked for, before scaling to the next
+        // hour's shares wanted.
+        let moved = checkpoint.target as f64 * rules.wanted as f64 / after.wanted.max(1) as f64;
+        if target <= 0.0 || moved <= 0.0 || moved >= target * 3.999 || moved <= target / 3.999 {
+            continue;
+        }
+        let shares = target * rules.wanted as f64 / moved;
+        let per_share = u64::MAX as f64 / target;
+        let took = checkpoint.time.checked_sub(before.time).filter(|s| *s > 0).unwrap_or(epoch_seconds);
+        tries += shares * per_share;
+        seconds += took as f64;
+        hours += 1;
+    }
+    (hours > 0 && seconds > 0.0).then(|| Hashrate { epoch: latest, per_second: tries / seconds, hours })
+}
+
+/// What `account` earned from mining and fees in the checkpoints from
+/// `from` to `latest`, where the validator's records start, and, asked from
+/// the start, the checkpoint it first appeared in: that of its first entry
+/// of any kind (the start of the records for an account there from launch,
+/// with none).
+fn earnings(
+    payments: &dyn crate::wallets::Payments,
+    account: &AccountId,
+    from: u64,
+    latest: u64,
+) -> Option<(u64, Vec<(u64, Income, u64)>, Option<u64>)> {
+    let mut found = Vec::new();
+    let mut since = None;
+    let mut first: Option<u64> = None;
+    let mut any = false;
+    let mut next = Some(from);
+    while let Some(at) = next.filter(|at| *at <= latest) {
+        let page = payments.earnings(account, at)?;
+        since.get_or_insert(page.since);
+        any |= !page.entries.is_empty();
+        if let Some(entry) = page.entries.iter().filter(|e| e.time.is_some() && e.epoch <= latest).min_by_key(|e| e.epoch) {
+            first = Some(first.map_or(entry.epoch, |f| f.min(entry.epoch)));
+        }
+        found.extend(
+            page.entries
+                .iter()
+                .filter(|entry| entry.time.is_some() && entry.epoch >= from && entry.epoch <= latest)
+                .filter(|entry| matches!(entry.income, Income::Mining | Income::Fees))
+                .map(|entry| (entry.epoch, entry.income, entry.amount)),
+        );
+        next = page.next.filter(|n| *n > at);
+    }
+    let since = since.unwrap_or(0);
+    let first = if from == 0 { first.or((!any).then_some(since)) } else { first };
+    Some((since, found, first))
+}
+
+/// The mining rewards and fee shares of one checkpoint.
+fn rewards_of(
+    explorer: &Explorer,
+    payments: &dyn crate::wallets::Payments,
+    epoch: u64,
+    target: Option<u64>,
+    next: u64,
+) -> serde_json::Value {
+    let latest = explorer.checkpoints.lock().unwrap().keys().next_back().copied().unwrap_or(0);
+    let mut earned = explorer.earned.lock().unwrap();
+    let gathered = earned.gather(payments, latest);
+    let rules = payments.work_rules(epoch);
+    let target = target.or(rules.as_ref().map(|r| r.first_target));
+    let since = earned.since;
+    let known = gathered.is_ok() && since.is_some_and(|since| epoch >= since);
+    let entries = earned.by_epoch.get(&epoch).cloned().unwrap_or_default();
+    drop(earned);
+    let mut mined: Vec<(AccountId, u64)> =
+        entries.iter().filter(|(_, income, _)| *income == Income::Mining).map(|(id, _, amount)| (*id, *amount)).collect();
+    mined.sort_by_key(|(id, amount)| (std::cmp::Reverse(*amount), *id));
+    let mut fees: Vec<(AccountId, u64)> =
+        entries.iter().filter(|(_, income, _)| *income == Income::Fees).map(|(id, _, amount)| (*id, *amount)).collect();
+    fees.sort_by_key(|(id, amount)| (std::cmp::Reverse(*amount), *id));
+    let paid: u128 = mined.iter().map(|(_, amount)| *amount as u128).sum();
+    let switches = rules.as_ref().is_some_and(|r| r.switches);
+    // Rewards follow work shares, but validators delete the shares when the
+    // hour closes, so only each wallet's part of the rewards is shown.
+    let miners: Vec<serde_json::Value> = mined
+        .iter()
+        .map(|(id, amount)| {
+            serde_json::json!({
+                "address": hex::encode(id.as_bytes()),
+                "amount": amount.to_string(),
+                "part": if paid == 0 { 0.0 } else { *amount as f64 / paid as f64 },
+            })
+        })
+        .collect();
+    let stakers: Vec<serde_json::Value> = fees
+        .iter()
+        .map(|(id, amount)| serde_json::json!({ "address": hex::encode(id.as_bytes()), "amount": amount.to_string() }))
+        .collect();
+    serde_json::json!({
+        "known": known,
+        "since": since,
+        "math": rules.as_ref().map(|r| r.math.clone()),
+        "harder": target.filter(|_| !switches && next > 0).map(|target| target as f64 / next as f64 - 1.0),
+        "mined": paid.to_string(),
+        "miners": miners,
+        "fees": fees.iter().map(|(_, amount)| *amount as u128).sum::<u128>().to_string(),
+        "stakers": stakers,
+    })
+}
+
+impl Explorer {
+    /// Fetches the checkpoints after the last one kept, up to `epoch`, and
+    /// asks again about validators that did not answer for recent ones.
+    fn catch_up(&self, payments: &dyn crate::wallets::Payments, epoch: u64) {
+        loop {
+            let (from, previous) = {
+                let kept = self.checkpoints.lock().unwrap();
+                match kept.last_key_value() {
+                    Some((last, checkpoint)) => (last + 1, Some(checkpoint.clone())),
+                    None => (0, None),
+                }
+            };
+            if from >= epoch {
+                break;
+            }
+            let answers = payments.checkpoints_each(from, 64);
+            // The chain comes from the first answer that has any; the others
+            // only say whether they hold the same checkpoints.
+            let Some(found) = answers.iter().flatten().find(|found| !found.is_empty()) else { break };
+            let holds = holdings(&answers);
+            let mut previous = previous;
+            let mut kept = self.checkpoints.lock().unwrap();
+            let mut added = false;
+            for decided in found {
+                let checkpoint = &decided.checkpoint;
+                let expected = previous.as_ref().map_or(from, |p| p.epoch + 1);
+                if checkpoint.epoch != expected {
+                    break;
+                }
+                if let Some(previous) = &previous
+                    && checkpoint.previous != previous.digest_bytes
+                {
+                    break;
+                }
+                let of = previous.as_ref().map_or_else(|| payments.launch_seats().len(), |p| p.next.len());
+                let digest = checkpoint.digest();
+                // Those whose signatures it carries, and those of its hour holding it.
+                let mut agreed: Vec<u16> = decided.precommits.iter().map(|vote| vote.validator).collect();
+                agreed.extend(holders(&holds, checkpoint.epoch, &digest, of));
+                agreed.sort_unstable();
+                agreed.dedup();
+                let row = Checkpoint {
+                    epoch: checkpoint.epoch,
+                    time: checkpoint.time,
+                    payments: checkpoint.payments,
+                    released: checkpoint.released.to_string(),
+                    agreed,
+                    of,
+                    round: decided.round,
+                    state: hex::encode(checkpoint.state.as_bytes()),
+                    digest: hex::encode(digest.as_bytes()),
+                    next: checkpoint.validators.clone(),
+                    target: checkpoint.target,
+                    digest_bytes: digest,
+                };
+                kept.insert(row.epoch, row.clone());
+                previous = Some(row);
+                added = true;
+            }
+            if !added {
+                break;
+            }
+        }
+        self.recheck(payments);
+    }
+
+    /// Asks again, at most once a minute, about recent checkpoints some
+    /// validator did not answer for: one restarting a moment ago holds them
+    /// once it is back.
+    fn recheck(&self, payments: &dyn crate::wallets::Payments) {
+        {
+            let mut rechecked = self.rechecked.lock().unwrap();
+            if rechecked.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                return;
+            }
+            *rechecked = Some(Instant::now());
+        }
+        let from = {
+            let kept = self.checkpoints.lock().unwrap();
+            kept.values().rev().take(64).filter(|c| c.agreed.len() < c.of).map(|c| c.epoch).min()
+        };
+        let Some(from) = from else { return };
+        let holds = holdings(&payments.checkpoints_each(from, 64));
+        let mut kept = self.checkpoints.lock().unwrap();
+        for checkpoint in kept.range_mut(from..).map(|(_, c)| c) {
+            let digest = checkpoint.digest_bytes;
+            let of = checkpoint.of;
+            checkpoint.agreed.extend(holders(&holds, checkpoint.epoch, &digest, of));
+            checkpoint.agreed.sort_unstable();
+            checkpoint.agreed.dedup();
+        }
+    }
+
+    pub(crate) fn overview(&self, payments: &dyn crate::wallets::Payments) -> anyhow::Result<Overview> {
+        if let Some((at, known)) = self.overview.lock().unwrap().as_ref()
+            && at.elapsed() < FRESH
+        {
+            return Ok(known.clone());
+        }
+        let status = payments.status()?;
+        self.catch_up(payments, status.epoch);
+        let kept = self.checkpoints.lock().unwrap();
+        let members = kept.values().next_back().map(|last| last.next.clone()).unwrap_or_default();
+        let recent: Vec<&Checkpoint> = kept.values().rev().take(RECENT).collect();
+        let validators = members
+            .iter()
+            .enumerate()
+            .map(|(seat, member)| {
+                let answered = status.validators.iter().find(|v| v.up && v.seat == Some(seat as u16));
+                Validator {
+                    seat,
+                    name: answered.map_or_else(|| format!("Validator {}", seat + 1), |v| v.name.clone()),
+                    up: answered.is_some(),
+                    epoch: answered.map_or(0, |v| v.epoch),
+                    agreed: recent.iter().filter(|c| c.agreed.contains(&(seat as u16))).count(),
+                    of: recent.len(),
+                    stake: member.stake.to_string(),
+                    account: member.account.map(|id| hex::encode(id.as_bytes())),
+                    address: member.address.clone(),
+                }
+            })
+            .collect();
+        let checkpoints = kept.values().rev().take(RECENT).cloned().collect();
+        let hashrate = hashrate(&kept, payments, status.epoch_seconds);
+        drop(kept);
+        let supply = payments.tokenomics().ok().map(|t| Supply {
+            cap: t.cap.to_string(),
+            released: t.released.to_string(),
+            per_hour: t.per_hour.to_string(),
+            in_wallets: t.in_wallets.to_string(),
+            staked: t.staked.to_string(),
+            stakers: t.stakers,
+            holding: t.holding,
+            holding_one: t.holding_one,
+            burned: t.burned.to_string(),
+        });
+        // Gathering rewards asks about every account, so it runs apart from
+        // this page (see `gather_rewards`); this shows what is gathered so far.
+        let miners = self.earned.try_lock().ok().and_then(|earned| earned.miners()).or_else(|| {
+            self.overview.lock().unwrap().as_ref().and_then(|(_, known)| known.miners.clone())
+        });
+        let overview = Overview {
+            epoch: status.epoch,
+            epoch_started: status.epoch_started,
+            epoch_seconds: status.epoch_seconds,
+            mining: status.math,
+            validators,
+            supply,
+            miners,
+            hashrate,
+            checkpoints,
+        };
+        *self.overview.lock().unwrap() = Some((Instant::now(), overview.clone()));
+        Ok(overview)
+    }
+
+    fn address(&self, payments: &dyn crate::wallets::Payments, address: &str) -> anyhow::Result<Address> {
+        if let Some((at, known)) = self.addresses.lock().unwrap().get(address)
+            && at.elapsed() < FRESH_ADDRESS
+        {
+            return Ok(known.clone());
+        }
+        // The checkpoints, for when the records start.
+        let _ = self.overview(payments);
+        let bytes: [u8; 32] = hex::decode(address)?.try_into().map_err(|_| anyhow::anyhow!("not an address"))?;
+        let looked = payments.lookup(&orien_crypto::Hash32(bytes))?;
+        let more = looked.entries.len() > MAX_ENTRIES;
+        let activity = looked
+            .entries
+            .iter()
+            .rev()
+            .take(MAX_ENTRIES)
+            .map(|entry| Entry {
+                epoch: entry.epoch,
+                time: entry.time,
+                kind: match entry.income {
+                    Income::Payment => "received",
+                    Income::Sent => "sent",
+                    Income::Mining => "mined",
+                    Income::Fees => "fees",
+                    Income::Claim => "claimed",
+                    Income::Refund => "refunded",
+                    Income::Unstaked => "unstaked",
+                },
+                amount: entry.amount.to_string(),
+                counterparty: entry.counterparty.map(|id| hex::encode(id.as_bytes())),
+            })
+            .collect();
+        let found = Address {
+            address: address.to_string(),
+            balance: looked.balance.max(0).to_string(),
+            staked: looked.staked.to_string(),
+            returning: looked.returning.to_string(),
+            payments_made: looked.payments_made,
+            activity,
+            more,
+            since: looked.since,
+            since_time: self.checkpoints.lock().unwrap().get(&looked.since).map(|c| c.time),
+        };
+        let mut kept = self.addresses.lock().unwrap();
+        if kept.len() >= MAX_ADDRESSES {
+            kept.clear();
+        }
+        kept.insert(address.to_string(), (Instant::now(), found.clone()));
+        Ok(found)
+    }
+}
+
+/// Each answering validator's checkpoints, by seat: epoch to digest.
+fn holdings(answers: &[Option<Vec<orien_ledger::close::Decided>>]) -> Vec<(u16, HashMap<u64, orien_crypto::Hash32>)> {
+    answers
+        .iter()
+        .enumerate()
+        .filter_map(|(seat, found)| {
+            let found = found.as_ref()?;
+            Some((seat as u16, found.iter().map(|d| (d.checkpoint.epoch, d.checkpoint.digest())).collect()))
+        })
+        .collect()
+}
+
+/// The seats of its hour (the first `of`) holding the checkpoint of
+/// `epoch` with this digest. A validator that checkpoint names for the
+/// next hour holds it too, but was not one of those agreeing to it.
+fn holders<'a>(
+    holds: &'a [(u16, HashMap<u64, orien_crypto::Hash32>)],
+    epoch: u64,
+    digest: &'a orien_crypto::Hash32,
+    of: usize,
+) -> impl Iterator<Item = u16> + 'a {
+    holds
+        .iter()
+        .filter(move |(seat, known)| usize::from(*seat) < of && known.get(&epoch) == Some(digest))
+        .map(|(seat, _)| *seat)
+}
+
+type Answer = Result<Response, Failure>;
+
+fn unavailable(error: anyhow::Error) -> Failure {
+    Failure::Unavailable(format!("the network did not answer: {error:#}"))
+}
+
+/// Mining rewards by checkpoint, as gathered so far: for each epoch, each
+/// address paid and how much. With the first checkpoint the records cover
+/// and the last gathered.
+pub struct Mined {
+    pub since: u64,
+    pub upto: u64,
+    pub by_epoch: BTreeMap<u64, Vec<(String, u64)>>,
+    /// When each checkpoint was made, in seconds since 1970.
+    pub times: BTreeMap<u64, u64>,
+}
+
+impl Explorer {
+    /// Brings the checkpoints and their rewards up to date, as a visit to
+    /// the explorer would, and gives the mining rewards.
+    pub(crate) fn mined(&self, payments: &dyn crate::wallets::Payments) -> Option<Mined> {
+        self.overview(payments).ok()?;
+        let kept = self.checkpoints.lock().unwrap();
+        let latest = kept.keys().next_back().copied()?;
+        let times: BTreeMap<u64, u64> = kept.iter().map(|(epoch, c)| (*epoch, c.time)).collect();
+        drop(kept);
+        let mut earned = self.earned.lock().unwrap();
+        earned.gather(payments, latest).ok()?;
+        let by_epoch = earned
+            .by_epoch
+            .iter()
+            .map(|(epoch, entries)| {
+                let paid = entries
+                    .iter()
+                    .filter(|(_, income, _)| *income == Income::Mining)
+                    .map(|(id, _, amount)| (hex::encode(id.as_bytes()), *amount))
+                    .collect();
+                (*epoch, paid)
+            })
+            .collect();
+        Some(Mined { since: earned.since?, upto: earned.upto?, by_epoch, times })
+    }
+}
+
+/// Gathers the rewards of checkpoints made since the last time, unless that
+/// is already under way, and names the wallets that turned up.
+fn gather_rewards(app: &App) {
+    let explorer = app.explorer();
+    let Some(latest) = explorer.checkpoints.lock().unwrap().keys().next_back().copied() else { return };
+    let Ok(mut earned) = explorer.earned.try_lock() else { return };
+    let _ = earned.gather(app.payments().as_ref(), latest);
+    drop(earned);
+    name_new_wallets(app);
+}
+
+/// Gives each wallet found since last time its nickname, in order of first
+/// appearance. Kept for the next time if the store can't take them now.
+pub(crate) fn name_new_wallets(app: &App) {
+    let unnamed = std::mem::take(&mut app.explorer().earned.lock().unwrap().unnamed);
+    if unnamed.is_empty() {
+        return;
+    }
+    let seen: Vec<(String, u64)> = unnamed.iter().map(|(id, epoch)| (hex::encode(id.as_bytes()), *epoch)).collect();
+    if let Err(error) = app.store().name_wallets(&seen) {
+        eprintln!("explorer: could not name new wallets: {error:#}");
+        app.explorer().earned.lock().unwrap().unnamed.extend(unnamed);
+    }
+}
+
+/// The network now: validators, supply and the latest checkpoints.
+pub async fn overview(State(app): State<Arc<App>>) -> Answer {
+    let gatherer = app.clone();
+    let found = tokio::task::spawn_blocking(move || app.explorer().overview(app.payments().as_ref()))
+        .await
+        .map_err(|e| Failure::Broken(e.into()))?
+        .map_err(unavailable)?;
+    // Not waited for: the miners' figures catch up on a later visit.
+    tokio::task::spawn_blocking(move || gather_rewards(&gatherer));
+    Ok(([(header::CACHE_CONTROL, "public, max-age=15")], Json(found)).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct Before {
+    before: Option<u64>,
+}
+
+/// Checkpoints, newest first, a page at a time: those before `before`.
+pub async fn checkpoints(State(app): State<Arc<App>>, Query(query): Query<Before>) -> Answer {
+    let found = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let explorer = app.explorer();
+        explorer.overview(app.payments().as_ref())?;
+        let kept = explorer.checkpoints.lock().unwrap();
+        let before = query.before.unwrap_or(u64::MAX);
+        let page: Vec<Checkpoint> = kept.range(..before).rev().take(PAGE as usize).map(|(_, c)| c.clone()).collect();
+        let more = page.last().is_some_and(|last| last.epoch > 0);
+        Ok(serde_json::json!({ "checkpoints": page, "more": more }))
+    })
+    .await
+    .map_err(|e| Failure::Broken(e.into()))?
+    .map_err(unavailable)?;
+    Ok(([(header::CACHE_CONTROL, "public, max-age=15")], Json(found)).into_response())
+}
+
+/// One checkpoint, with the validators of its hour.
+pub async fn checkpoint(State(app): State<Arc<App>>, Path(epoch): Path<u64>) -> Answer {
+    let found = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
+        let explorer = app.explorer();
+        explorer.overview(app.payments().as_ref())?;
+        let kept = explorer.checkpoints.lock().unwrap();
+        let Some(checkpoint) = kept.get(&epoch) else { return Ok(None) };
+        // Its hour's validators: those the checkpoint before named.
+        let members = match epoch.checked_sub(1) {
+            Some(before) => kept.get(&before).map(|c| c.next.clone()).unwrap_or_default(),
+            None => app.payments().launch_seats(),
+        };
+        let validators: Vec<serde_json::Value> = members
+            .iter()
+            .enumerate()
+            .map(|(seat, member)| {
+                serde_json::json!({
+                    "seat": seat,
+                    "stake": member.stake.to_string(),
+                    "account": member.account.map(|id| hex::encode(id.as_bytes())),
+                    "agreed": checkpoint.agreed.contains(&(seat as u16)),
+                })
+            })
+            .collect();
+        let target = epoch.checked_sub(1).and_then(|b| kept.get(&b)).map(|c| c.target);
+        let next = checkpoint.target;
+        let found = serde_json::json!({
+            "checkpoint": checkpoint,
+            "previous": hex::encode(
+                epoch.checked_sub(1).and_then(|b| kept.get(&b)).map(|c| c.digest_bytes).unwrap_or_default().as_bytes()
+            ),
+            "validators": validators,
+            "latest": kept.keys().next_back(),
+        });
+        drop(kept);
+        let mut found = found;
+        found["rewards"] = rewards_of(explorer, app.payments().as_ref(), epoch, target, next);
+        Ok(Some(found))
+    })
+    .await
+    .map_err(|e| Failure::Broken(e.into()))?
+    .map_err(unavailable)?
+    .ok_or(Failure::NotFound)?;
+    Ok(([(header::CACHE_CONTROL, "public, max-age=60")], Json(found)).into_response())
+}
+
+/// The largest holders, from the latest checkpoint.
+pub async fn top(State(app): State<Arc<App>>) -> Answer {
+    let found = tokio::task::spawn_blocking(move || app.payments().tokenomics())
+        .await
+        .map_err(|e| Failure::Broken(e.into()))?
+        .map_err(unavailable)?;
+    let holders: Vec<serde_json::Value> = found
+        .top
+        .iter()
+        .map(|holder| {
+            serde_json::json!({
+                "address": holder.address,
+                "holds": holder.holds.to_string(),
+                "staked": holder.staked.to_string(),
+                "sent": holder.sent,
+                "share": holder.share,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "epoch": found.epoch,
+        "in_wallets": found.in_wallets.to_string(),
+        "holding": found.holding,
+        "holders": holders,
+    });
+    Ok(([(header::CACHE_CONTROL, "public, max-age=60")], Json(body)).into_response())
+}
+
+/// An address's balance and activity.
+pub async fn address(State(app): State<Arc<App>>, Path(address): Path<String>) -> Answer {
+    let address = crate::store::orien_address(&address).map_err(|e| Failure::Refused(e.to_string()))?;
+    let found = tokio::task::spawn_blocking(move || app.explorer().address(app.payments().as_ref(), &address))
+        .await
+        .map_err(|e| Failure::Broken(e.into()))?
+        .map_err(unavailable)?;
+    Ok(([(header::CACHE_CONTROL, "public, max-age=20")], Json(found)).into_response())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_validator_joining_holds_its_first_checkpoint_without_agreeing_to_it() {
+        let digest = orien_crypto::Hash32::default();
+        let holding: HashMap<u64, orien_crypto::Hash32> = [(259, digest)].into();
+        // Five answer, the fifth named in 259 for the next hour.
+        let holds: Vec<(u16, HashMap<u64, orien_crypto::Hash32>)> = (0..5).map(|seat| (seat, holding.clone())).collect();
+        assert_eq!(holders(&holds, 259, &digest, 4).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(holders(&holds, 259, &digest, 5).count(), 5);
+        assert_eq!(holders(&holds, 258, &digest, 5).count(), 0);
+    }
+}

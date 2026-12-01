@@ -1,0 +1,6 @@
+mining for 6fb0c1d4 on 2 of 4 processor cores
+epoch 409: about one try in 103768 makes a share; the account holds 118.378017249
+epoch 409: getting RandomX ready (up to a minute, with 2 GB of memory)...
+--- final status ---
+{"address":"6fb0c1d4e5e3f2459dfb83c97446d5697c0d1b9f623b367174eb09730f77b42b","balance":"118.378017249","balanceUnits":"118378017249","epoch":409,"error":null,"found":0,"largePages":false,"light":false,"log":["mining for 6fb0c1d4 on 2 of 4 processor cores","epoch 409: about one try in 103768 makes a share; the account holds 118.378017249","epoch 409: getting RandomX ready (up to a minute, with 2 GB of memory)..."],"oneIn":103768,"phase":"warming","startedUnix":1796165968,"taken":0,"threads":2,"triesPerSecond":0.0,"validators":5}
+  ready

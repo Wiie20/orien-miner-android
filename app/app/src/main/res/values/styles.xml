@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The desktop wallet's dark pearl-violet world (the wallet's UNGU
+         theme): deep blue-violet gradient, serif display type. The
+         activity paints the gradient itself; the theme only has to
+         agree with it at the edges. -->
+    <style name="Theme.OrienMiner" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0C0C13</item>
+        <item name="android:statusBarColor">#191924</item>
+        <item name="android:navigationBarColor">#0C0C13</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

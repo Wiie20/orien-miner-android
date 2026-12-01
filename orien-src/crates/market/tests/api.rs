@@ -1,0 +1,1661 @@
+//! The marketplace server, asked the way its pages ask it.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use orien_market::api::{store_for_tests, sign_in_without_wallet_for_tests, App, COOKIE, router, sign_in_for_tests};
+use orien_market::images::Folder;
+use orien_market::mail::Mailer;
+use orien_market::prices::Prices;
+use orien_market::screen::Screener;
+use orien_market::store::Store;
+use orien_market::wallets::Fake;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+/// The marketplace's own address in tests.
+const MARKET: &str = "0000000000000000000000000000000000000000000000000000000000000abc";
+
+/// A fresh folder for a test's pictures, which the system clears in time.
+fn folder() -> Folder {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).unwrap();
+    Folder::open(&std::env::temp_dir().join(format!("orien-market-test-{}", hex::encode(random)))).unwrap()
+}
+
+struct Market {
+    app: Arc<App>,
+}
+
+impl Market {
+    fn screened(word: &str) -> Market {
+        let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::refusing_for_tests(word), Arc::new(Fake::default()), MARKET);
+        Market { app: Arc::new(app.unwrap().with_prices(Prices::fixed_for_tests(65_000.0))) }
+    }
+
+    fn new() -> Market {
+        Market { app: Arc::new(App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), Arc::new(Fake::default()), MARKET).unwrap().with_prices(Prices::fixed_for_tests(65_000.0))) }
+    }
+
+    async fn ask(&self, method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            request = request.header(header::COOKIE, format!("theme=dark; {COOKIE}={token}"));
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = router(self.app.clone()).oneshot(request.body(body).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+}
+
+fn logo() -> Value {
+    json!({
+        "title": "Logo design",
+        "description": "Clean, simple logos.",
+        "category": "design",
+        "price": 200_000_000_000u64,
+        "pay_to": "be5b7cc81cbe475fe002bee2597c30b0ae4f030434e93f12ade7f1a266c6258b"
+    })
+}
+
+#[tokio::test]
+async fn sellers_post_and_anyone_browses() {
+    let market = Market::new();
+    let (status, body) = market.ask("GET", "/api/market/listings", None, None).await;
+    assert_eq!((status, body["listings"].as_array().unwrap().len()), (StatusCode::OK, 0));
+
+    // Posting needs signing in.
+    let (status, _) = market.ask("POST", "/api/market/listings", None, Some(logo())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = market.ask("POST", "/api/market/listings", Some("forged"), Some(logo())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let (status, body) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = body["listing"]["id"].as_i64().unwrap();
+    assert_eq!(body["listing"]["seller_name"], "Maya");
+
+    let (_, body) = market.ask("GET", "/api/market/listings?category=design&q=logo", None, None).await;
+    assert_eq!(body["listings"][0]["id"], id);
+    let (_, body) = market.ask("GET", &format!("/api/market/listings/{id}"), None, None).await;
+    assert_eq!((body["listing"]["title"].as_str(), body["mine"].as_bool()), (Some("Logo design"), Some(false)));
+
+    let (status, body) = market.ask("GET", "/api/market/me", Some(&maya), None).await;
+    assert_eq!((status, body["account"]["name"].as_str()), (StatusCode::OK, Some("Maya")));
+    assert_eq!(body["listings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn only_the_seller_changes_a_listing_and_a_closed_one_is_hidden() {
+    let market = Market::new();
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let (_, body) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    let id = body["listing"]["id"].as_i64().unwrap();
+    let path = format!("/api/market/listings/{id}");
+
+    let mut changed = logo();
+    changed["title"] = json!("Mine now");
+    let (status, _) = market.ask("PUT", &path, Some(&sam), Some(changed.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = market.ask("PUT", &path, Some(&maya), Some(changed)).await;
+    assert_eq!((status, body["listing"]["title"].as_str()), (StatusCode::OK, Some("Mine now")));
+
+    let close = json!({ "open": false });
+    let (status, _) = market.ask("POST", &format!("{path}/open"), Some(&sam), Some(close.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = market.ask("POST", &format!("{path}/open"), Some(&maya), Some(close)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(market.ask("GET", &path, None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(market.ask("GET", &path, Some(&sam), None).await.0, StatusCode::NOT_FOUND);
+    let (status, body) = market.ask("GET", &path, Some(&maya), None).await;
+    assert_eq!((status, body["mine"].as_bool()), (StatusCode::OK, Some(true)));
+}
+
+#[tokio::test]
+async fn a_bad_listing_is_refused_in_plain_words() {
+    let market = Market::new();
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let mut bad = logo();
+    bad["category"] = json!("weapons");
+    let (status, body) = market.ask("POST", "/api/market/listings", Some(&maya), Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("categories"));
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_session() {
+    let market = Market::new();
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    assert_eq!(market.ask("GET", "/api/market/me", Some(&maya), None).await.0, StatusCode::OK);
+    assert_eq!(market.ask("POST", "/api/market/signout", Some(&maya), None).await.0, StatusCode::OK);
+    assert_eq!(market.ask("GET", "/api/market/me", Some(&maya), None).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_email_code_signs_in_and_a_new_email_is_asked_for_a_name() {
+    let market = Market::new();
+    let start = json!({ "email": "Maya@Example.com" });
+    let (status, body) = market.ask("POST", "/api/market/email/start", None, Some(start.clone())).await;
+    assert_eq!((status, body["sent"].as_str()), (StatusCode::OK, Some("maya@example.com")));
+    let (status, _) = market.ask("POST", "/api/market/email/start", None, Some(start)).await;
+    assert_eq!(status, StatusCode::OK, "asking again within a minute sends nothing new, and the first code still works");
+    let (status, _) =
+        market.ask("POST", "/api/market/email/start", None, Some(json!({ "email": "nonsense" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The code was printed, not sent; the store makes another to test with.
+    let code = market.app.code_for_tests("maya@example.com");
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let finish = |code: &str, name: &str| json!({ "email": "maya@example.com", "code": code, "name": name });
+    let (status, _) = market.ask("POST", "/api/market/email/finish", None, Some(finish(wrong, ""))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = market.ask("POST", "/api/market/email/finish", None, Some(finish(&code, ""))).await;
+    assert_eq!((status, body["needs_name"].as_bool()), (StatusCode::OK, Some(true)));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/market/email/finish")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(finish(&code, "Maya").to_string()))
+        .unwrap();
+    let response = router(market.app.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().to_string();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Strict"));
+    let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
+    let (_, body) = market.ask("GET", "/api/market/me", Some(&token), None).await;
+    assert_eq!(body["account"]["name"], "Maya");
+
+    // The code is used up; a fresh one signs the same account in, no name asked.
+    let (status, _) = market.ask("POST", "/api/market/email/finish", None, Some(finish(&code, ""))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let code = market.app.code_for_tests("maya@example.com");
+    let (status, body) = market.ask("POST", "/api/market/email/finish", None, Some(finish(&code, ""))).await;
+    assert_eq!((status, body["account"]["name"].as_str()), (StatusCode::OK, Some("Maya")));
+}
+
+#[tokio::test]
+async fn the_screening_model_keeps_bad_listings_and_names_out_and_nothing_unchecked_gets_in() {
+    let market = Market::screened("stolen");
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let mut bad = logo();
+    bad["description"] = json!("Selling stolen accounts");
+    let (status, body) = market.ask("POST", "/api/market/listings", Some(&maya), Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("illegal goods or services"), "{body}");
+
+    // When the model cannot be asked, nothing is saved.
+    let mut unchecked = logo();
+    unchecked["description"] = json!("this will fail to be checked");
+    let (status, body) = market.ask("POST", "/api/market/listings", Some(&maya), Some(unchecked)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body["error"].as_str().unwrap().contains("cannot be checked right now"));
+    let (_, body) = market.ask("GET", "/api/market/listings", None, None).await;
+    assert_eq!(body["listings"].as_array().unwrap().len(), 0);
+
+    // A good listing goes through, and an edit is checked too.
+    let (status, body) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = body["listing"]["id"].as_i64().unwrap();
+    let mut edit = logo();
+    edit["title"] = json!("stolen logos");
+    let (status, _) = market.ask("PUT", &format!("/api/market/listings/{id}"), Some(&maya), Some(edit)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A new account's name is checked before the account is made.
+    let email = "sam@example.com";
+    market.ask("POST", "/api/market/email/start", None, Some(json!({ "email": email }))).await;
+    let code = market.app.code_for_tests(email);
+    let finish = json!({ "email": email, "code": code, "name": "stolen goods" });
+    let (status, _) = market.ask("POST", "/api/market/email/finish", None, Some(finish)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let finish = json!({ "email": email, "code": code, "name": "Sam" });
+    let (status, body) = market.ask("POST", "/api/market/email/finish", None, Some(finish)).await;
+    assert_eq!((status, body["account"]["name"].as_str()), (StatusCode::OK, Some("Sam")), "the code still works after a refused name");
+}
+
+#[tokio::test]
+async fn a_seller_sets_up_a_profile_with_a_picture() {
+    let market = Market::new();
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let (status, body) =
+        market.ask("PUT", "/api/market/me", Some(&maya), Some(json!({ "name": "Maya_Lin", "bio": "Designer in Lisbon.", "contact": { "telegram": "@maya_designs" } }))).await;
+    assert_eq!((status, body["account"]["bio"].as_str()), (StatusCode::OK, Some("Designer in Lisbon.")));
+    let id = body["account"]["id"].as_i64().unwrap();
+    // Names are usernames, unique whatever the case.
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    for (bad, why) in [("", "empty"), ("Maya Lin", "a space"), ("Mа", "too short"), ("Mаya", "a Cyrillic а"), ("maya_lin", "taken")] {
+        let (status, body) = market.ask("PUT", "/api/market/me", Some(&sam), Some(json!({ "name": bad }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {body}");
+    }
+    let (status, _) = market.ask("PUT", "/api/market/me", Some(&maya), Some(json!({ "name": "maya_LIN", "bio": "Designer in Lisbon.", "contact": { "telegram": "@maya_designs" } }))).await;
+    assert_eq!(status, StatusCode::OK, "changing the case of your own name is fine");
+    let (status, body) = market.ask("GET", "/api/market/users/MAYA_lin", None, None).await;
+    assert_eq!((status, body["account"]["id"].as_i64()), (StatusCode::OK, Some(id)), "{body}");
+    let (status, _) = market.ask("GET", "/api/market/users/nobody", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A picture is sent as the body, and comes back as a square JPEG.
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgb8(900, 600).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let send = |bytes: Vec<u8>, token: Option<String>| {
+        let mut request = Request::builder().method("POST").uri("/api/market/me/picture");
+        if let Some(token) = token {
+            request = request.header(header::COOKIE, format!("{COOKIE}={token}"));
+        }
+        router(market.app.clone()).oneshot(request.body(Body::from(bytes)).unwrap())
+    };
+    assert_eq!(send(png.clone(), None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(send(b"not a picture".to_vec(), Some(maya.clone())).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let response = send(png, Some(maya.clone())).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let picture = body["account"]["picture"].as_str().unwrap().to_string();
+
+    let response = router(market.app.clone())
+        .oneshot(Request::builder().uri(format!("/api/market/images/{picture}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(image::load_from_memory(&bytes).unwrap().width(), orien_market::images::PICTURE);
+
+    // The public profile shows the open listings only.
+    let (_, posted) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    let mut other = logo();
+    other["title"] = json!("Icons");
+    let (_, closed) = market.ask("POST", "/api/market/listings", Some(&maya), Some(other)).await;
+    let closed = closed["listing"]["id"].as_i64().unwrap();
+    market.ask("POST", &format!("/api/market/listings/{closed}/open"), Some(&maya), Some(json!({ "open": false }))).await;
+    let (status, body) = market.ask("GET", &format!("/api/market/profiles/{id}"), None, None).await;
+    assert_eq!((status, body["account"]["name"].as_str()), (StatusCode::OK, Some("maya_LIN")));
+    assert_eq!(body["listings"].as_array().unwrap().len(), 1);
+    assert_eq!(body["listings"][0]["id"], posted["listing"]["id"]);
+    assert!(body["account"].get("email").is_none(), "a profile never shows the email used to sign in");
+    assert_eq!(body["account"]["contact"]["telegram"], "maya_designs");
+    let (_, body) = market.ask("GET", &format!("/api/market/listings/{}", posted["listing"]["id"]), None, None).await;
+    assert_eq!(body["seller"]["contact"]["telegram"], "maya_designs", "a listing shows how to reach its seller");
+    assert_eq!(market.ask("GET", "/api/market/images/..%2Fmarket.db", None, None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_seller_links_their_wallet_before_listing() {
+    let payments = Arc::new(Fake::default());
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), payments.clone(), MARKET);
+    let market = Market { app: Arc::new(app.unwrap().with_prices(Prices::fixed_for_tests(65_000.0))) };
+    let email = "maya@example.com";
+    market.ask("POST", "/api/market/email/start", None, Some(json!({ "email": email }))).await;
+    let code = market.app.code_for_tests(email);
+    let finish = json!({ "email": email, "code": code, "name": "Maya" });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/market/email/finish")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(finish.to_string()))
+        .unwrap();
+    let response = router(market.app.clone()).oneshot(request).await.unwrap();
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().to_string();
+    let maya = cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
+
+    // No listing before a wallet is linked.
+    let (status, body) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("verify a wallet"), "{body}");
+
+    // Typed on the website: an address that never held ORN is likely a typo.
+    let wallet = "be5b7cc81cbe475fe002bee2597c30b0ae4f030434e93f12ade7f1a266c6258b";
+    let (status, body) = market.ask("POST", "/api/market/me/wallet", Some(&maya), Some(json!({ "address": wallet }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("never held any ORN"), "{body}");
+
+    // Orien Wallet names its own address, which may be brand new: linked at once.
+    let (status, body) = market.ask("POST", "/api/market/me/wallet", Some(&maya), Some(json!({ "address": wallet, "app": true }))).await;
+    assert_eq!((status, body["wallet"].as_str()), (StatusCode::OK, Some(wallet)));
+
+    // A typed address that has held ORN is linked at once too.
+    let other = "d".repeat(64);
+    payments.held.lock().unwrap().push(other.parse().unwrap());
+    let (status, body) = market.ask("POST", "/api/market/me/wallet", Some(&maya), Some(json!({ "address": other }))).await;
+    assert_eq!((status, body["wallet"].as_str()), (StatusCode::OK, Some(other.as_str())));
+    market.ask("POST", "/api/market/me/wallet", Some(&maya), Some(json!({ "address": wallet, "app": true }))).await;
+    let (_, body) = market.ask("GET", "/api/market/me/wallet", Some(&maya), None).await;
+    assert_eq!(body["wallet"], wallet);
+
+    // Linked but not verified: still no listing.
+    let reach = json!({ "name": "Maya", "contact": { "x": "maya" } });
+    assert_eq!(market.ask("PUT", "/api/market/me", Some(&maya), Some(reach)).await.0, StatusCode::OK);
+    let mut listing = logo();
+    listing.as_object_mut().unwrap().remove("pay_to");
+    let (status, _) = market.ask("POST", "/api/market/listings", Some(&maya), Some(listing.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the wallet isn't verified yet");
+
+    // Verified by its small payment: listings pay to it, whatever the form says.
+    let (_, body) = market.ask("POST", "/api/market/me/wallet/verify", Some(&maya), None).await;
+    let amount = body["proof"]["amount"].as_u64().unwrap();
+    let id = |hex: &str| orien_crypto::Hash32(hex::decode(hex).unwrap().try_into().unwrap());
+    payments.payments.lock().unwrap().push((id(MARKET), orien_market::wallets::Incoming { from: id(wallet), amount, epoch: 0 }));
+    orien_market::proofs::check_once(&market.app).unwrap();
+    // Now only another verified wallet can be the one paid at.
+    let (status, _) = market.ask("POST", "/api/market/me/wallet", Some(&maya), Some(json!({ "address": other }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = market.ask("POST", "/api/market/listings", Some(&maya), Some(listing)).await;
+    assert_eq!((status, body["listing"]["pay_to"].as_str()), (StatusCode::CREATED, Some(wallet)));
+    let (_, body) = market.ask("GET", "/api/market/me", Some(&maya), None).await;
+    assert_eq!(body["account"]["wallet"], wallet);
+}
+
+#[tokio::test]
+async fn buyers_message_sellers_and_bad_messages_are_kept_out() {
+    let market = Market::screened("stolen");
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let (_, posted) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    let listing = posted["listing"]["id"].as_i64().unwrap();
+    let path = format!("/api/market/listings/{listing}/messages");
+
+    assert_eq!(market.ask("POST", &path, None, Some(json!({ "body": "Hi" }))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(market.ask("POST", &path, Some(&maya), Some(json!({ "body": "Hi" }))).await.0, StatusCode::BAD_REQUEST);
+    let (status, body) = market.ask("POST", &path, Some(&sam), Some(json!({ "body": "Want some stolen accounts?" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("message cannot be posted"), "{body}");
+
+    let (status, body) = market.ask("POST", &path, Some(&sam), Some(json!({ "body": "Hi! By Friday?" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let conversation = body["conversation"].as_i64().unwrap();
+
+    let (_, me) = market.ask("GET", "/api/market/me", Some(&maya), None).await;
+    assert_eq!(me["unread"], 1);
+    let (_, list) = market.ask("GET", "/api/market/conversations", Some(&maya), None).await;
+    assert_eq!(list["conversations"][0]["with_name"], "Sam");
+    assert_eq!(list["conversations"][0]["listing_title"], "Logo design");
+
+    let thread = format!("/api/market/conversations/{conversation}");
+    let (_, read) = market.ask("GET", &thread, Some(&maya), None).await;
+    assert_eq!(read["messages"][0]["body"], "Hi! By Friday?");
+    let (_, me) = market.ask("GET", "/api/market/me", Some(&maya), None).await;
+    assert_eq!(me["unread"], 0);
+    let (status, _) = market.ask("POST", &format!("{thread}/messages"), Some(&maya), Some(json!({ "body": "Yes!" }))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let eve = sign_in_for_tests(&market.app, "Eve");
+    assert_eq!(market.ask("GET", &thread, Some(&eve), None).await.0, StatusCode::NOT_FOUND);
+
+    market.ask("POST", &format!("{thread}/block"), Some(&maya), Some(json!({ "block": true }))).await;
+    let (status, body) = market.ask("POST", &format!("{thread}/messages"), Some(&sam), Some(json!({ "body": "Hello?" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("not taking messages"));
+}
+
+#[tokio::test]
+async fn anyone_messages_anyone_by_name() {
+    let market = Market::screened("stolen");
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let path = "/api/market/users/maya/messages";
+
+    assert_eq!(market.ask("POST", path, None, Some(json!({ "body": "Hi" }))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(market.ask("POST", path, Some(&maya), Some(json!({ "body": "Hi" }))).await.0, StatusCode::BAD_REQUEST, "not oneself");
+    let (status, _) = market.ask("POST", "/api/market/users/nobody/messages", Some(&sam), Some(json!({ "body": "Hi" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = market.ask("POST", path, Some(&sam), Some(json!({ "body": "Want some stolen accounts?" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "screened");
+
+    let (status, body) = market.ask("POST", path, Some(&sam), Some(json!({ "body": "Hi Maya" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let conversation = body["conversation"].as_i64().unwrap();
+    assert_eq!((body["message"]["body"].as_str(), body["message"]["kind"].as_str()), (Some("Hi Maya"), Some("text")));
+    let (_, again) = market.ask("POST", "/api/market/users/Sam/messages", Some(&maya), Some(json!({ "body": "Hi Sam" }))).await;
+    assert_eq!(again["conversation"].as_i64(), Some(conversation), "the same conversation either way");
+
+    let (_, list) = market.ask("GET", "/api/market/conversations", Some(&sam), None).await;
+    let direct = &list["conversations"][0];
+    assert_eq!((direct["id"].as_i64(), direct["with_name"].as_str()), (Some(conversation), Some("Maya")));
+    assert!(direct["listing"].is_null() && direct["listing_title"].is_null() && direct["price"].is_null() && direct["pay_to"].is_null());
+    let (status, read) = market.ask("GET", &format!("/api/market/conversations/{conversation}"), Some(&sam), None).await;
+    assert_eq!((status, read["messages"].as_array().unwrap().len()), (StatusCode::OK, 2));
+    assert!(read["conversation"]["listing"].is_null());
+    let (status, _) = market
+        .ask("POST", &format!("/api/market/conversations/{conversation}/request"), Some(&maya), Some(json!({ "amount": 5 })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "payment requests need a listing");
+
+    // Who may message: kept when an older app leaves it out, shown on /me,
+    // and told to viewers of the profile.
+    let (_, me) = market.ask("GET", "/api/market/me", Some(&maya), None).await;
+    assert_eq!(me["account"]["messages_from"], "everyone");
+    let (status, _) = market.ask("PUT", "/api/market/me", Some(&maya), Some(json!({ "name": "Maya", "messages_from": "anyone" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    market.ask("PUT", "/api/market/me", Some(&maya), Some(json!({ "name": "Maya", "messages_from": "nobody" }))).await;
+    market.ask("PUT", "/api/market/me", Some(&maya), Some(json!({ "name": "Maya", "bio": "Hello" }))).await;
+    let (_, me) = market.ask("GET", "/api/market/me", Some(&maya), None).await;
+    assert_eq!(me["account"]["messages_from"], "nobody");
+    let eve = sign_in_for_tests(&market.app, "Eve");
+    let (_, profile) = market.ask("GET", "/api/market/users/Maya", Some(&eve), None).await;
+    assert_eq!(profile["takes_messages"], false);
+    let (status, body) = market.ask("POST", path, Some(&eve), Some(json!({ "body": "Hi" }))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("Maya isn't taking new messages")));
+    let (_, profile) = market.ask("GET", "/api/market/users/Maya", Some(&sam), None).await;
+    assert_eq!(profile["takes_messages"], true, "Sam's conversation goes on");
+    assert_eq!(market.ask("POST", path, Some(&sam), Some(json!({ "body": "Still there?" }))).await.0, StatusCode::OK);
+
+    market.ask("POST", &format!("/api/market/conversations/{conversation}/block"), Some(&maya), Some(json!({ "block": true }))).await;
+    let (status, body) = market.ask("POST", path, Some(&sam), Some(json!({ "body": "Hello?" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("not taking messages"), "{body}");
+}
+
+#[tokio::test]
+async fn a_seller_adds_pictures_to_a_listing() {
+    let market = Market::screened("never");
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let (_, posted) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    let id = posted["listing"]["id"].as_i64().unwrap();
+    let mut png = Vec::new();
+    image::DynamicImage::new_rgb8(800, 800).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let upload = |token: &str| {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/market/listings/{id}/pictures"))
+            .header(header::COOKIE, format!("{COOKIE}={token}"))
+            .body(Body::from(png.clone()))
+            .unwrap();
+        router(market.app.clone()).oneshot(request)
+    };
+    assert_eq!(upload(&sam).await.unwrap().status(), StatusCode::NOT_FOUND, "only the seller");
+    let response = upload(&maya).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let picture = body["listing"]["pictures"][0].as_str().unwrap().to_string();
+    let (_, shown) = market.ask("GET", "/api/market/listings", None, None).await;
+    assert_eq!(shown["listings"][0]["pictures"][0], picture.as_str());
+    let response = router(market.app.clone())
+        .oneshot(Request::builder().uri(format!("/api/market/images/{picture}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let back = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((back.width(), back.height()), (orien_market::images::LISTING_WIDTH, orien_market::images::LISTING_HEIGHT));
+    let (status, body) = market.ask("DELETE", &format!("/api/market/listings/{id}/pictures/{picture}"), Some(&maya), None).await;
+    assert_eq!((status, body["listing"]["pictures"].as_array().unwrap().len()), (StatusCode::OK, 0));
+}
+
+/// The verified wallet a test account was made with.
+async fn verified_wallet(market: &Market, token: &str) -> String {
+    let (_, body) = market.ask("GET", "/api/market/me/wallet", Some(token), None).await;
+    body["wallet"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn swap_offers_go_on_the_board_and_are_taken_through_requests() {
+    let market = Market::new();
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let (status, _) = market.ask("POST", "/api/market/swaps", None, Some(json!({ "orn": 1, "sats": 20000 }))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // New offers come from one of the seller's verified wallets.
+    let refused = "Verify this wallet on your Orien Network profile before offering a swap from it.";
+    let (status, body) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "orn": 500_000_000_000u64, "sats": 1_000_000 }))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some(refused)), "no wallet named");
+    let (status, body) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "orn": 500_000_000_000u64, "sats": 1_000_000, "wallet": "cd".repeat(32) }))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some(refused)), "not verified");
+    let sams_wallet = verified_wallet(&market, &sam).await;
+    let (status, _) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "orn": 500_000_000_000u64, "sats": 1_000_000, "wallet": sams_wallet }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "someone else's verified wallet");
+    let wallet = verified_wallet(&market, &maya).await;
+    let (status, body) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "orn": 500_000_000_000u64, "sats": 1_000_000, "wallet": wallet }))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = body["offer"]["id"].as_i64().unwrap();
+    let (_, board) = market.ask("GET", "/api/market/swaps", None, None).await;
+    assert_eq!(board["offers"][0]["seller_name"], "Maya");
+    assert_eq!(board["bitcoin"]["usd"], 65_000.0, "with Bitcoin's dollar price");
+    let (status, history) = market.ask("GET", "/api/market/swaps/history", None, None).await;
+    assert_eq!((status, history), (StatusCode::OK, json!({ "last": null, "swaps": [], "more": false })), "public, and empty with no swap done");
+
+    let mayas_phone = "ab".repeat(32);
+    market.ask("POST", "/api/market/push/register", Some(&maya), Some(json!({ "token": mayas_phone, "addresses": [] }))).await;
+    // Maya's wallet isn't open: the offer shows so, and can't be taken.
+    assert_eq!(board["offers"][0]["seller_online"], false);
+    let (status, body) = market.ask("POST", &format!("/api/market/swaps/{id}/take"), Some(&sam), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "The seller's Orien Wallet isn't open right now, so this swap can't start. Try again later.");
+    // Her wallet asks about its swaps, as it does every few seconds while open.
+    market.ask("GET", "/api/market/swaps/mine", Some(&maya), None).await;
+    let (_, board) = market.ask("GET", "/api/market/swaps", None, None).await;
+    assert_eq!(board["offers"][0]["seller_online"], true);
+    let (status, body) = market.ask("POST", &format!("/api/market/swaps/{id}/take"), Some(&sam), None).await;
+    assert_eq!((status, body["swap"]["offer"]["state"].as_str()), (StatusCode::OK, Some("held")));
+    let notebook = Notebook::default();
+    assert_eq!(orien_market::push::check_once(&market.app, &notebook).unwrap(), 1, "the seller's phone hears");
+    let told: Value = serde_json::from_str(&notebook.0.lock().unwrap()[0].2).unwrap();
+    assert_eq!((told["aps"]["alert"]["body"].as_str(), told["swap"].as_i64()), (Some("Sam took your offer of 500 ORN"), Some(id)));
+    let (status, _) = market.ask("POST", &format!("/api/market/swaps/{id}/take"), Some(&sam), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "already held");
+    let (_, mine) = market.ask("GET", "/api/market/swaps/mine", Some(&maya), None).await;
+    assert_eq!((mine["swaps"][0]["selling"].as_bool(), mine["swaps"][0]["taker_name"].as_str()), (Some(true), Some("Sam")));
+    let (status, _) = market.ask("POST", &format!("/api/market/swaps/{id}/offer"), Some(&maya), Some(json!({ "code": "orien-offer:junk" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = market.ask("POST", &format!("/api/market/swaps/{id}/close"), Some(&maya), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a held offer cannot be withdrawn");
+
+    // Unfunded buy offers via /api/market/swaps are strictly refused.
+    let (status, _) = market
+        .ask(
+            "POST",
+            "/api/market/swaps",
+            Some(&sam),
+            Some(json!({ "side": "buy", "coin": "sol", "orn": 100_000_000_000u64, "lamports": 50_000_000u64, "address": "ab".repeat(32) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unfunded buy offers are refused");
+}
+
+#[tokio::test]
+async fn funded_buy_orders_verify_on_chain_settle_automatically_and_never_leak_secret() {
+    use orien_market::orders::{FakeOrderChain, settle_once};
+    use orien_swap::order::{OrderAccount, OrderTerms, STATE_FILLED, STATE_OPEN};
+    use orien_swap::solana;
+
+    const ORN: u64 = 1_000_000_000;
+    const SOL: u64 = 1_000_000_000;
+    let now_unix = 1_800_000_000i64;
+    let payments = Arc::new(Fake::default());
+    *payments.epoch.lock().unwrap() = 300;
+    let chain = Arc::new(FakeOrderChain::new(now_unix));
+    let app = App::new(
+        Store::in_memory().unwrap(),
+        folder(),
+        "https://orien.network",
+        true,
+        Mailer::log_only(),
+        Screener::off(),
+        payments.clone(),
+        MARKET,
+    )
+    .unwrap()
+    .with_prices(Prices::fixed_for_tests(65_000.0))
+    .with_order_chain(chain.clone())
+    .with_max_order_lamports(5 * SOL);
+    let market = Market { app: Arc::new(app) };
+    let sam = sign_in_for_tests(&market.app, "Sam"); // buyer
+    let maya = sign_in_for_tests(&market.app, "Maya"); // seller
+
+    let secret = [0x55u8; 32];
+    let hash = orien_ledger::types::lock_hash(&secret);
+    let secret_hex = hex::encode(secret);
+    let buyer_orien = [0xabu8; 32];
+    let buyer_orien_id = orien_crypto::Hash32(buyer_orien);
+    let seller_orien = [0xcdu8; 32];
+    let seller_orien_id = orien_crypto::Hash32(seller_orien);
+    let order_pk = [0x11u8; 32];
+    let buyer_sol = [0x22u8; 32];
+    let seller_sol = [0x33u8; 32];
+    let order_pubkey = solana::text(&order_pk);
+
+    // Put an open funded order on FakeOrderChain.
+    let acct = OrderAccount {
+        state: STATE_OPEN,
+        terms: OrderTerms {
+            hash,
+            buyer: buyer_sol,
+            authority: buyer_sol,
+            buyer_orien,
+            orn_amount: 100 * ORN,
+            amount: SOL / 2,
+            expiry: now_unix + 7 * 24 * 3600,
+            min_bond: 0,
+            max_fill_window: 4 * 3600,
+        },
+        base_lamports: SOL / 2 + 1_752_600,
+        seller: [0u8; 32],
+        fill_deadline: 0,
+    };
+    chain.orders.lock().unwrap().insert(order_pk, acct.clone());
+
+    // Wrong secret is refused.
+    let (status, _) = market
+        .ask("POST", "/api/market/orders", Some(&sam), Some(json!({ "order_pubkey": order_pubkey, "secret": hex::encode([0x99u8; 32]) })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong secret refused");
+
+    // Over per-order cap (> 5 SOL) is refused.
+    let big_pk = [0x44u8; 32];
+    let mut big_acct = acct.clone();
+    big_acct.terms.amount = 6 * SOL;
+    chain.orders.lock().unwrap().insert(big_pk, big_acct);
+    let (status, _) = market
+        .ask("POST", "/api/market/orders", Some(&sam), Some(json!({ "order_pubkey": solana::text(&big_pk), "secret": secret_hex })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "over SOL cap refused");
+
+    // Valid funded buy order succeeds and NEVER leaks secret in any response.
+    let (status, created) = market
+        .ask("POST", "/api/market/orders", Some(&sam), Some(json!({ "order_pubkey": order_pubkey, "secret": secret_hex })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(!created.to_string().contains(&secret_hex), "secret must never be returned");
+    let order_id = created["order"]["id"].as_i64().unwrap();
+
+    // Hidden from old clients (without sides=buy), shown with sides=sell,buy as funded & online.
+    let (_, old_board) = market.ask("GET", "/api/market/swaps?coins=sol", None, None).await;
+    assert!(old_board["offers"].as_array().unwrap().is_empty());
+    let (_, full_board) = market.ask("GET", "/api/market/swaps?coins=sol&sides=sell,buy", None, None).await;
+    assert!(!full_board.to_string().contains(&secret_hex));
+    assert_eq!(full_board["order_program"], orien_swap::order::DEVNET_ORDER_PROGRAM);
+    let bid = &full_board["offers"][0];
+    assert_eq!((bid["id"].as_i64(), bid["side"].as_str(), bid["funded"].as_bool(), bid["seller_online"].as_bool()), (Some(order_id), Some("buy"), Some(true), Some(true)));
+
+    // Seller with 0 SOL can reserve via /reserve (refused if short on ORN, succeeds with enough ORN).
+    let short_orien = [0xeeu8; 32];
+    payments.spendable.lock().unwrap().push((orien_crypto::Hash32(short_orien), 50 * ORN));
+    let (status, _) = market
+        .ask("POST", &format!("/api/market/orders/{order_id}/reserve"), Some(&maya), Some(json!({ "seller_sol": solana::text(&seller_sol), "wallet": hex::encode(short_orien) })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "cannot reserve without enough ORN");
+    payments.spendable.lock().unwrap().push((seller_orien_id, 200 * ORN));
+    let (status, res) = market
+        .ask("POST", &format!("/api/market/orders/{order_id}/reserve"), Some(&maya), Some(json!({ "seller_sol": solana::text(&seller_sol), "wallet": hex::encode(seller_orien) })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "reserve relays fill on Solana: {res}");
+    assert_eq!(chain.orders.lock().unwrap().get(&order_pk).unwrap().state, STATE_FILLED);
+
+    // Seller fills on Solana WITHOUT locking ORN on Orien: refused, secret never used!
+    let (status, _) = market
+        .ask("POST", &format!("/api/market/orders/{order_id}/fill"), Some(&maya), Some(json!({ "lock_from": hex::encode(seller_orien), "lock_seq": 7 })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "must not accept fill without proven ORN lock");
+    assert!(chain.claims.lock().unwrap().is_empty(), "secret must not be released without ORN lock");
+
+    // Seller locks the WRONG amount on Orien: still refused!
+    payments.locks.lock().unwrap().push((
+        seller_orien_id,
+        7,
+        orien_ledger::Escrow { to: buyer_orien_id, amount: 50 * ORN, hash, until: 305 },
+    ));
+    let (status, _) = market
+        .ask("POST", &format!("/api/market/orders/{order_id}/fill"), Some(&maya), Some(json!({ "lock_from": hex::encode(seller_orien), "lock_seq": 7 })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong ORN amount refused");
+    assert!(chain.claims.lock().unwrap().is_empty());
+
+    // Seller locks the EXACT ORN on Orien for buyer_orien with hash H: accepted and auto-settled!
+    payments.locks.lock().unwrap().push((
+        seller_orien_id,
+        8,
+        orien_ledger::Escrow { to: buyer_orien_id, amount: 100 * ORN, hash, until: 305 },
+    ));
+    let (status, body) = market
+        .ask("POST", &format!("/api/market/orders/{order_id}/fill"), Some(&maya), Some(json!({ "lock_from": hex::encode(seller_orien), "lock_seq": 8 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Run settlement deterministically (background task may also run it; idempotent).
+    let _ = settle_once(&market.app).unwrap();
+    assert_eq!(payments.claimed_locks.lock().unwrap().len(), 1, "server claimed ORN for buyer");
+    assert_eq!(payments.claimed_locks.lock().unwrap()[0].2, buyer_orien_id);
+    assert_eq!(chain.claims.lock().unwrap().len(), 1, "server relayed SOL claim to seller");
+    assert_eq!(chain.claims.lock().unwrap()[0].1, seller_sol);
+
+    let (_, mine) = market.ask("GET", "/api/market/orders/mine", Some(&sam), None).await;
+    assert!(!mine.to_string().contains(&secret_hex));
+    assert_eq!(mine["orders"][0]["state"], "done");
+    assert_eq!(mine["orders"][0]["orn_claimed"], true);
+    assert_eq!(mine["orders"][0]["sol_claimed"], true);
+
+    // Cancelled order syncs cleanly.
+    let order_pk2 = [0x77u8; 32];
+    chain.orders.lock().unwrap().insert(order_pk2, acct.clone());
+    let (_, c2) = market
+        .ask("POST", "/api/market/orders", Some(&sam), Some(json!({ "order_pubkey": solana::text(&order_pk2), "secret": secret_hex })))
+        .await;
+    let id2 = c2["order"]["id"].as_i64().unwrap();
+    chain.orders.lock().unwrap().remove(&order_pk2);
+    let (status, synced) = market.ask("POST", &format!("/api/market/orders/{id2}/sync"), Some(&sam), None).await;
+    assert_eq!((status, synced["order"]["state"].as_str()), (StatusCode::OK, Some("cancelled")));
+
+    // Lapsed fill -> settle_once relays reopen -> returns to open on board.
+    let order_pk3 = [0x88u8; 32];
+    let mut acct3 = acct.clone();
+    acct3.terms.expiry = now_unix + 7 * 24 * 3600;
+    chain.orders.lock().unwrap().insert(order_pk3, acct3.clone());
+    let (_, c3) = market
+        .ask("POST", "/api/market/orders", Some(&sam), Some(json!({ "order_pubkey": solana::text(&order_pk3), "secret": secret_hex })))
+        .await;
+    let id3 = c3["order"]["id"].as_i64().unwrap();
+    let deadline3 = now_unix + 3600;
+    {
+        let mut map = chain.orders.lock().unwrap();
+        let o = map.get_mut(&order_pk3).unwrap();
+        o.state = STATE_FILLED;
+        o.seller = seller_sol;
+        o.fill_deadline = deadline3;
+    }
+    // Simulate a filled row whose ORN was never claimed before fill_deadline elapsed.
+    store_for_tests(&market.app, |s| {
+        s.mark_funded_filled(id3, 1, &solana::text(&seller_sol), &hex::encode(seller_orien), 99, deadline3).unwrap();
+    });
+    *chain.clock.lock().unwrap() = deadline3 + 1;
+    let _ = settle_once(&market.app).unwrap();
+    assert_eq!(chain.reopens.lock().unwrap().as_slice(), &[order_pk3], "server relayed reopen on lapsed fill");
+    let reopened = store_for_tests(&market.app, |s| s.funded_order(id3).unwrap().unwrap());
+    assert_eq!(reopened.state, "open");
+
+    // Expired order -> settle_once relays expire -> closed as expired.
+    *chain.clock.lock().unwrap() = acct3.terms.expiry + 1;
+    let _ = settle_once(&market.app).unwrap();
+    assert_eq!(chain.expires.lock().unwrap().as_slice(), &[order_pk3], "server relayed expire after expiry");
+    let expired = store_for_tests(&market.app, |s| s.funded_order(id3).unwrap().unwrap());
+    assert_eq!(expired.state, "expired");
+
+    // Finished funded buy order is priced (either automatically by the background task or via price_funded_order) and appears in public swap history.
+    store_for_tests(&market.app, |s| s.price_funded_order(order_id, 75.0).unwrap());
+    let (status, history) = market.ask("GET", "/api/market/swaps/history", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["swaps"].as_array().unwrap().len(), 1);
+    assert_eq!(history["swaps"][0]["coin"], "sol");
+    assert!(history["swaps"][0]["usd"].as_f64().unwrap() > 0.0);
+}
+
+#[tokio::test]
+async fn an_offer_whose_wallet_no_longer_holds_the_orn_leaves_the_board() {
+    const ORN: u64 = 1_000_000_000;
+    let payments = Arc::new(Fake::default());
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), payments.clone(), MARKET);
+    let market = Market { app: Arc::new(app.unwrap().with_prices(Prices::fixed_for_tests(65_000.0))) };
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let wallet = verified_wallet(&market, &maya).await;
+    let id = |hex: &str| orien_crypto::Hash32(hex::decode(hex).unwrap().try_into().unwrap());
+    let offer = |orn: u64| json!({ "swap_version": 5, "orn": orn, "sats": 1_000_000, "wallet": wallet, "payout": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq" });
+    let (status, body) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(offer(500 * ORN))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let big = body["offer"]["id"].as_i64().unwrap();
+    let (_, body) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(offer(100 * ORN))).await;
+    let small = body["offer"]["id"].as_i64().unwrap();
+    // An old offer naming no wallet, from before they had to, stays as before.
+    let maya_id = store_for_tests(&market.app, |s| s.account_id_for_tests("Maya"));
+    let old = store_for_tests(&market.app, |s| s.post_swap(maya_id, 900 * ORN, 1_000_000).unwrap().id);
+
+    // The wallet holds 200 ORN: the 500 ORN offer leaves the board, the 100 stays.
+    payments.spendable.lock().unwrap().push((id(&wallet), 200 * ORN));
+    market.ask("GET", "/api/market/swaps/mine", Some(&maya), None).await;
+    let (_, board) = market.ask("GET", "/api/market/swaps", None, None).await;
+    let shown: Vec<i64> = board["offers"].as_array().unwrap().iter().map(|o| o["id"].as_i64().unwrap()).collect();
+    assert!(!shown.contains(&big) && shown.contains(&small) && shown.contains(&old), "{shown:?}");
+    let (status, body) = market.ask("POST", &format!("/api/market/swaps/{big}/take"), Some(&sam), Some(json!({ "address": "ab".repeat(32), "swap_version": 3 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "That offer isn't available any more: the seller's wallet no longer holds enough ORN.");
+
+    // Its seller sees which offer their wallet can't cover.
+    let (_, mine) = market.ask("GET", "/api/market/swaps/mine", Some(&maya), None).await;
+    let flag = |offer: i64| mine["swaps"].as_array().unwrap().iter().find(|s| s["offer"]["id"] == offer).unwrap()["short_of_orn"].clone();
+    assert_eq!((flag(big), flag(small), flag(old)), (json!(true), json!(false), json!(false)));
+    let (_, theirs) = market.ask("GET", "/api/market/swaps/mine", Some(&sam), None).await;
+    assert!(theirs["swaps"].as_array().unwrap().is_empty());
+
+    // The smaller one can still be taken.
+    let (status, _) = market.ask("POST", &format!("/api/market/swaps/{small}/take"), Some(&sam), Some(json!({ "address": "ab".repeat(32), "swap_version": 3 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    // Maya's wallet then can't lock it after all: it withdraws the taken
+    // offer, which only works so, and Sam isn't counted for it.
+    let close = format!("/api/market/swaps/{small}/close");
+    assert_eq!(market.ask("POST", &close, Some(&maya), None).await.0, StatusCode::BAD_REQUEST, "held, so not without short");
+    assert_eq!(market.ask("POST", &close, Some(&sam), Some(json!({ "short": true }))).await.0, StatusCode::BAD_REQUEST, "only the seller");
+    assert_eq!(market.ask("POST", &close, Some(&maya), Some(json!({ "short": true }))).await.0, StatusCode::OK);
+    let (_, theirs) = market.ask("GET", "/api/market/swaps/mine", Some(&sam), None).await;
+    assert!(theirs["swaps"].as_array().unwrap().is_empty(), "closed offers leave his list");
+    let lapses = store_for_tests(&market.app, |s| s.lapses_for_tests());
+    assert_eq!(lapses, 0, "the buyer isn't counted");
+}
+
+#[tokio::test]
+async fn the_contact_form_sends_and_keeps_floods_and_bad_messages_out() {
+    let market = Market::new();
+    let message = |email: &str, text: &str| json!({ "name": "Ada", "email": email, "message": text });
+    let (status, answer) = market.ask("POST", "/api/market/contact", None, Some(message("ada@example.com", "Hello, I have a question about mining."))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["sent"], true);
+
+    let (status, _) = market.ask("POST", "/api/market/contact", None, Some(message("ada@example.com", "hi"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "too short");
+    let (status, _) = market.ask("POST", "/api/market/contact", None, Some(message("not an email", "Hello there, a question."))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "not an email");
+
+    // A program filling in the hidden field is told it worked, and nothing counts.
+    let mut trap = message("bot@example.com", "Buy cheap things here now!");
+    trap["website"] = json!("https://spam.example");
+    let (status, _) = market.ask("POST", "/api/market/contact", None, Some(trap)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for _ in 0..2 {
+        let (status, _) = market.ask("POST", "/api/market/contact", None, Some(message("ada@example.com", "Another question for you."))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, answer) = market.ask("POST", "/api/market/contact", None, Some(message("ada@example.com", "And yet another question."))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(answer["error"].as_str().unwrap().contains("too many"), "{answer}");
+}
+
+/// Notifications written down instead of sent to Apple.
+#[derive(Default)]
+struct Notebook(std::sync::Mutex<Vec<(String, bool, String)>>, std::sync::atomic::AtomicBool);
+
+impl orien_market::push::Notify for Notebook {
+    fn notify(&self, token: &str, sandbox: bool, payload: &str) -> orien_market::push::Sent {
+        self.0.lock().unwrap().push((token.into(), sandbox, payload.into()));
+        if self.1.load(std::sync::atomic::Ordering::Relaxed) { orien_market::push::Sent::Gone } else { orien_market::push::Sent::Delivered }
+    }
+}
+
+#[tokio::test]
+async fn phones_hear_about_payments_to_their_wallets_once() {
+    use orien_market::push::check_once;
+    use orien_market::wallets::Incoming;
+    let payments = Arc::new(Fake::default());
+    *payments.epoch.lock().unwrap() = 30;
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), payments.clone(), MARKET);
+    let market = Market { app: Arc::new(app.unwrap().with_prices(Prices::fixed_for_tests(65_000.0))) };
+    let phone = "ab".repeat(32);
+    let wallet = "cd".repeat(32);
+    let other = "ef".repeat(32);
+    let id = |hex: &str| orien_crypto::Hash32(hex::decode(hex).unwrap().try_into().unwrap());
+    let pay = |to: &str, amount: u64| payments.payments.lock().unwrap().push((id(to), Incoming { from: id(&other), amount, epoch: 30 }));
+
+    // Already there when the phone registers: not told about.
+    pay(&wallet, 5_000_000_000);
+    let (status, body) = market.ask("POST", "/api/market/push/register", None, Some(json!({ "token": phone, "sandbox": true, "addresses": [wallet, wallet.to_uppercase()] }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["addresses"], 1, "the same address twice is one");
+    let notebook = Notebook::default();
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 0);
+
+    // A new payment: told once, to the phone, as a sandbox build.
+    pay(&wallet, 25_000_000_000);
+    pay(&other, 1_000_000_000);
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 1);
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 0, "not twice");
+    let sent = notebook.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].0.as_str(), sent[0].1), (phone.as_str(), true));
+    let payload: Value = serde_json::from_str(&sent[0].2).unwrap();
+    assert_eq!(payload["aps"]["alert"]["body"], "You received 25 ORN");
+    assert_eq!(payload["address"], wallet);
+
+    // Bad requests are refused in words.
+    let too_many: Vec<String> = (0..51).map(|i| format!("{i:064x}")).collect();
+    for bad in [json!({ "token": "nothex", "addresses": [] }), json!({ "token": phone, "addresses": ["123"] }), json!({ "token": phone, "addresses": too_many })] {
+        let (status, body) = market.ask("POST", "/api/market/push/register", None, Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // Apple says the phone is gone: it is forgotten.
+    notebook.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    pay(&wallet, 2_000_000_000);
+    check_once(&market.app, &notebook).unwrap();
+    notebook.1.store(false, std::sync::atomic::Ordering::Relaxed);
+    pay(&wallet, 3_000_000_000);
+    let before = notebook.0.lock().unwrap().len();
+    check_once(&market.app, &notebook).unwrap();
+    assert_eq!(notebook.0.lock().unwrap().len(), before, "a forgotten phone hears nothing");
+
+    // Registering again, then unregistering, ends it too.
+    market.ask("POST", "/api/market/push/register", None, Some(json!({ "token": phone, "sandbox": false, "addresses": [wallet] }))).await;
+    check_once(&market.app, &notebook).unwrap();
+    let (status, _) = market.ask("POST", "/api/market/push/unregister", None, Some(json!({ "token": phone }))).await;
+    assert_eq!(status, StatusCode::OK);
+    pay(&wallet, 4_000_000_000);
+    let before = notebook.0.lock().unwrap().len();
+    check_once(&market.app, &notebook).unwrap();
+    assert_eq!(notebook.0.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn phones_hear_about_mining_rewards_merged() {
+    use orien_market::push::check_once;
+    let payments = Arc::new(Fake::default());
+    *payments.epoch.lock().unwrap() = 30;
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), payments.clone(), MARKET);
+    let market = Market { app: Arc::new(app.unwrap().with_prices(Prices::fixed_for_tests(65_000.0))) };
+    let (phone, miner) = ("ab".repeat(32), "cd".repeat(32));
+    let id = orien_crypto::Hash32(hex::decode(&miner).unwrap().try_into().unwrap());
+    let mine = |amount: u64, epoch: u64| payments.mined.lock().unwrap().push((id, amount, epoch));
+
+    mine(9_000_000_000, 30);
+    market.ask("POST", "/api/market/push/register", None, Some(json!({ "token": phone, "sandbox": true, "addresses": [miner] }))).await;
+    let notebook = Notebook::default();
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 0, "rewards from before registering are not told");
+
+    // Muting "received" leaves mining alone; muting "mining" stops it.
+    market.ask("POST", "/api/market/push/register", None, Some(json!({ "token": phone, "sandbox": true, "addresses": [miner], "mute": ["received", "mining"] }))).await;
+    mine(1_000_000_000, 30);
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 0, "mining muted");
+    market.ask("POST", "/api/market/push/register", None, Some(json!({ "token": phone, "sandbox": true, "addresses": [miner], "mute": ["received"] }))).await;
+
+    // Two rewards seen at once: one notification with their sum.
+    mine(4_000_000_000, 30);
+    mine(8_004_000_000, 31);
+    *payments.epoch.lock().unwrap() = 31;
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 1);
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 0, "not twice");
+    let sent = notebook.0.lock().unwrap().clone();
+    let payload: Value = serde_json::from_str(&sent[0].2).unwrap();
+    assert_eq!(payload["aps"]["alert"]["title"], "Orien Wallet");
+    assert_eq!(payload["aps"]["alert"]["body"], "You mined 12 ORN");
+    assert_eq!(payload["address"], miner);
+}
+
+#[tokio::test]
+async fn wallets_on_older_swap_rules_cannot_take_once_the_gate_is_on() {
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), Arc::new(Fake::default()), MARKET)
+        .unwrap()
+        .with_prices(Prices::fixed_for_tests(65_000.0))
+        .with_min_swap_version(2);
+    let market = Market { app: Arc::new(app) };
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let wallet = verified_wallet(&market, &maya).await;
+    let (_, body) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "orn": 5_000_000_000u64, "sats": 15_000, "wallet": wallet }))).await;
+    let id = body["offer"]["id"].as_i64().unwrap();
+    let buyer = "bb".repeat(32);
+    let path = format!("/api/market/swaps/{id}/take");
+    market.ask("GET", "/api/market/swaps/mine", Some(&maya), None).await;
+    let (status, body) = market.ask("POST", &path, Some(&sam), Some(json!({ "address": buyer }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("update Orien Wallet"), "{body}");
+    let (status, body) = market.ask("POST", &path, Some(&sam), Some(json!({ "address": buyer, "swap_version": 2 }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn sol_offers_are_shown_and_taken_only_by_wallets_that_know_them() {
+    use orien_swap::sol::{SolOffer, SolReply};
+    use orien_swap::swap::LockRef;
+    let market = Market::new();
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let payout = "99zcMPAgZwXxoLDwor424zro9BGMATTsMk8djqov2qKf";
+    let wallet = verified_wallet(&market, &maya).await;
+    // Too small, or with no payout address: refused in words.
+    let (status, _) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "coin": "sol", "orn": 5_000_000_000u64, "lamports": 1000, "payout": payout, "wallet": wallet }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "coin": "sol", "orn": 5_000_000_000u64, "lamports": 200_000_000u64, "wallet": wallet }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "coin": "sol", "orn": 5_000_000_000u64, "lamports": 200_000_000u64, "payout": payout, "wallet": wallet }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!((body["offer"]["coin"].as_str(), body["offer"]["lamports"].as_u64(), body["offer"]["sats"].as_u64()), (Some("sol"), Some(200_000_000), Some(0)));
+    let id = body["offer"]["id"].as_i64().unwrap();
+    market.ask("POST", "/api/market/swaps", Some(&maya), Some(json!({ "swap_version": 5, "orn": 1_000_000_000u64, "sats": 20_000, "wallet": wallet }))).await;
+
+    // Wallets from before SOL swaps see Bitcoin only; newer ones ask for both, SOL first.
+    let (_, board) = market.ask("GET", "/api/market/swaps", None, None).await;
+    assert!(board["offers"].as_array().unwrap().iter().all(|o| o["coin"] == "btc"));
+    let (_, board) = market.ask("GET", "/api/market/swaps?coins=sol,btc", None, None).await;
+    let coins: Vec<&str> = board["offers"].as_array().unwrap().iter().map(|o| o["coin"].as_str().unwrap()).collect();
+    assert_eq!(coins, ["sol", "btc"]);
+    assert_eq!(board["solana"]["usd"], 70.0);
+
+    let path = format!("/api/market/swaps/{id}/take");
+    let buyer = "bb".repeat(32);
+    market.ask("GET", "/api/market/swaps/mine", Some(&maya), None).await;
+    let (status, body) = market.ask("POST", &path, Some(&sam), Some(json!({ "address": buyer, "swap_version": 2 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("SOL"), "{body}");
+    let (status, body) = market.ask("POST", &path, Some(&sam), Some(json!({ "address": buyer, "swap_version": 3 }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The seller's wallet posts a SOL offer code, checked against the offer.
+    let offer = |lamports: u64, payout: &str| SolOffer {
+        network: "orien".into(),
+        orn: 5_000_000_000,
+        lamports,
+        hash: [7; 32],
+        lock: LockRef { from: MARKET.parse().unwrap(), seq: 1 },
+        buyer: buyer.parse().unwrap(),
+        payout: payout.into(),
+        fee: payout.into(),
+    };
+    let code_path = format!("/api/market/swaps/{id}/offer");
+    let (status, _) = market.ask("POST", &code_path, Some(&maya), Some(json!({ "code": offer(100_000_000, payout).code() }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "another price");
+    let (status, _) = market.ask("POST", &code_path, Some(&maya), Some(json!({ "code": offer(200_000_000, "11111111111111111111111111111111").code() }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "another payout");
+    let (status, body) = market.ask("POST", &code_path, Some(&maya), Some(json!({ "code": offer(200_000_000, payout).code() }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let reply = |hash: [u8; 32]| SolReply { hash, lock: payout.into(), refund: payout.into() }.code();
+    let good_reply = SolReply { hash: [7; 32], lock: payout.into(), refund: "11111111111111111111111111111111".into() }.code();
+    let reply_path = format!("/api/market/swaps/{id}/reply");
+    let (status, _) = market.ask("POST", &reply_path, Some(&sam), Some(json!({ "code": reply([8; 32]) }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "another swap's reply");
+    // The reply helper pays refunds to the payout itself: refused.
+    let (status, body) = market.ask("POST", &reply_path, Some(&sam), Some(json!({ "code": reply([7; 32]) }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "refund = payout: {body}");
+    let (status, body) = market.ask("POST", &reply_path, Some(&sam), Some(json!({ "code": good_reply }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_wallet_is_verified_by_a_small_payment_and_then_named() {
+    use orien_market::wallets::Incoming;
+    let payments = Arc::new(Fake::default());
+    *payments.epoch.lock().unwrap() = 40;
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), payments.clone(), MARKET);
+    let market = Market { app: Arc::new(app.unwrap().with_prices(Prices::fixed_for_tests(65_000.0))) };
+    let id = |hex: &str| orien_crypto::Hash32(hex::decode(hex).unwrap().try_into().unwrap());
+    let (maya, eve) = (sign_in_without_wallet_for_tests(&market.app, "Maya"), sign_in_without_wallet_for_tests(&market.app, "Eve"));
+    let wallet = "7a".repeat(32);
+    market.ask("POST", "/api/market/me/wallet", Some(&maya), Some(json!({ "address": wallet, "app": true }))).await;
+    // Eve names Maya's wallet as her own: allowed for payouts, never verified.
+    market.ask("POST", "/api/market/me/wallet", Some(&eve), Some(json!({ "address": wallet, "app": true }))).await;
+
+    let (status, _) = market.ask("GET", &format!("/api/market/wallets/{wallet}"), None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "nobody has verified it yet");
+
+    let (status, body) = market.ask("POST", "/api/market/me/wallet/verify", Some(&maya), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let amount = body["proof"]["amount"].as_u64().unwrap();
+    assert!((100_000..1_000_000).contains(&amount) && amount % 1_000 == 0, "{amount}");
+    assert_eq!(body["proof"]["to"], MARKET);
+    assert_eq!(body["proof"]["address"], wallet);
+    assert_eq!(body["proof"]["verified"], false);
+    let (_, again) = market.ask("POST", "/api/market/me/wallet/verify", Some(&maya), None).await;
+    assert_eq!(again["proof"]["amount"], amount, "the same amount until it is paid");
+    let (_, theirs) = market.ask("POST", "/api/market/me/wallet/verify", Some(&eve), None).await;
+    assert_ne!(theirs["proof"]["amount"], amount, "each waiting proof has its own amount");
+
+    // A wrong amount, or the right one from another wallet, proves nothing.
+    let pay = |from: &str, amount: u64| payments.payments.lock().unwrap().push((id(MARKET), Incoming { from: id(from), amount, epoch: 40 }));
+    pay(&wallet, amount + 1_000);
+    pay(&"11".repeat(32), amount);
+    orien_market::proofs::check_once(&market.app).unwrap();
+    let (_, body) = market.ask("GET", "/api/market/me/wallet", Some(&maya), None).await;
+    assert_eq!(body["verified"], false);
+
+    pay(&wallet, amount);
+    assert_eq!(orien_market::proofs::check_once(&market.app).unwrap(), 1);
+    let (_, body) = market.ask("GET", "/api/market/me/wallet", Some(&maya), None).await;
+    assert_eq!(body["verified"], true);
+    let (_, body) = market.ask("GET", "/api/market/me/wallet", Some(&eve), None).await;
+    assert_eq!(body["verified"], false, "Eve never paid from it");
+
+    let (status, body) = market.ask("GET", &format!("/api/market/wallets/{}", wallet.to_uppercase()), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "Maya");
+    let (_, body) = market.ask("POST", "/api/market/wallets/lookup", None, Some(json!({ "addresses": [wallet, "22".repeat(32), "nonsense"] }))).await;
+    assert_eq!(body["profiles"].as_object().unwrap().len(), 1);
+    assert_eq!(body["profiles"][&wallet]["name"], "Maya");
+
+    // Websites get the public profile: bio, full picture and profile
+    // addresses, and the usernames Maya shows. No email, ever.
+    let (status, _) = market
+        .ask("PUT", "/api/market/me", Some(&maya), Some(json!({ "name": "Maya", "bio": "I draw logos.", "contact": { "x": "@maya_draws", "telegram": "", "discord": "maya.draws" } })))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = market.ask("GET", &format!("/api/market/wallets/{wallet}"), None, None).await;
+    assert_eq!(body["bio"], "I draw logos.");
+    assert_eq!(body["profile_url"], "https://orien.network/u/Maya/");
+    assert_eq!(body["picture_url"], Value::Null, "she has no picture yet");
+    assert_eq!(body["banner_url"], Value::Null);
+    assert_eq!(body["links"], json!([
+        { "kind": "x", "handle": "maya_draws", "url": "https://x.com/maya_draws" },
+        { "kind": "discord", "handle": "maya.draws", "url": null },
+    ]));
+    assert!(!body.to_string().contains('@'), "no email: {body}");
+    let (_, listed) = market.ask("POST", "/api/market/wallets/lookup", None, Some(json!({ "addresses": [wallet] }))).await;
+    assert_eq!(listed["profiles"][&wallet], body);
+
+    // Any website may read them from a visitor's browser.
+    for (method, path) in [("GET", format!("/api/market/wallets/{wallet}")), ("OPTIONS", "/api/market/wallets/lookup".to_string())] {
+        let response = router(market.app.clone())
+            .oneshot(Request::builder().method(method).uri(path).header(header::ORIGIN, "https://example.com").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{method}: {}", response.status());
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*", "{method}");
+    }
+    let too_many: Vec<String> = (0..101).map(|i| format!("{i:064x}")).collect();
+    let (status, _) = market.ask("POST", "/api/market/wallets/lookup", None, Some(json!({ "addresses": too_many }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A second wallet, named in her app: verified by choice, by its own payment.
+    let savings = "33".repeat(32);
+    let (status, body) = market
+        .ask("PUT", "/api/market/me/wallets", Some(&maya), Some(json!({ "device": "mac", "wallets": [{ "address": savings, "name": "Savings" }] })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = market.ask("POST", "/api/market/me/wallet/verify", Some(&maya), Some(json!({ "address": savings }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["proof"]["name"], "Savings");
+    pay(&savings, body["proof"]["amount"].as_u64().unwrap());
+    orien_market::proofs::check_once(&market.app).unwrap();
+    let (_, body) = market.ask("POST", "/api/market/wallets/lookup", None, Some(json!({ "addresses": [wallet, savings] }))).await;
+    assert_eq!(body["profiles"][&savings]["name"], "Maya");
+    assert_eq!(body["profiles"][&savings]["wallet_name"], "Savings");
+    let (_, mine) = market.ask("GET", "/api/market/me/wallet", Some(&maya), None).await;
+    assert_eq!(mine["wallets"].as_array().unwrap().len(), 2);
+    let maya_id = body["profiles"][&savings]["id"].as_i64().unwrap();
+    let (_, profile) = market.ask("GET", &format!("/api/market/profiles/{maya_id}"), None, None).await;
+    assert_eq!(profile["wallets"].as_array().unwrap().len(), 2, "{profile}");
+    assert_eq!(profile["account"]["wallet_verified"], true);
+
+    // Linking another wallet to be paid at keeps the verified ones.
+    market.ask("POST", "/api/market/me/wallet", Some(&maya), Some(json!({ "address": savings, "app": true }))).await;
+    let (status, _) = market.ask("GET", &format!("/api/market/wallets/{wallet}"), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Removing one stops it being named.
+    let (status, _) = market.ask("POST", "/api/market/me/wallet/remove", Some(&maya), Some(json!({ "address": wallet }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = market.ask("GET", &format!("/api/market/wallets/{wallet}"), None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Found by name to pay: only people with a verified wallet.
+    let (status, body) = market.ask("GET", "/api/market/profiles?q=MA", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = body["profiles"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{body}");
+    assert_eq!(found[0]["name"], "Maya");
+    assert_eq!(found[0]["wallets"][0]["name"], "Savings");
+    let (_, body) = market.ask("GET", "/api/market/profiles?q=eve", None, None).await;
+    assert_eq!(body["profiles"].as_array().unwrap().len(), 0, "Eve verified nothing");
+    let (_, body) = market.ask("GET", "/api/market/profiles?q=m", None, None).await;
+    assert_eq!(body["profiles"].as_array().unwrap().len(), 0, "one letter finds nobody");
+    let (_, body) = market.ask("GET", "/api/market/profiles?q=%25", None, None).await;
+    assert_eq!(body["profiles"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_signed_in_phone_hears_about_messages_and_payment_requests() {
+    use orien_market::push::check_once;
+    let market = Market::new();
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let phone = "ab".repeat(32);
+    // Maya's phone, signed in, with no wallets of its own yet.
+    let (status, body) = market.ask("POST", "/api/market/push/register", Some(&maya), Some(json!({ "token": phone, "addresses": [] }))).await;
+    assert_eq!((status, body["account"].as_bool()), (StatusCode::OK, Some(true)), "{body}");
+
+    let (_, posted) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    let listing = posted["listing"]["id"].as_i64().unwrap();
+    let long = format!("Hi! {}", "Can you do it by Friday? ".repeat(10));
+    let (_, body) = market.ask("POST", &format!("/api/market/listings/{listing}/messages"), Some(&sam), Some(json!({ "body": long }))).await;
+    let conversation = body["conversation"].as_i64().unwrap();
+    let notebook = Notebook::default();
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 1);
+    let sent = notebook.0.lock().unwrap().clone();
+    let payload: Value = serde_json::from_str(&sent[0].2).unwrap();
+    let text = payload["aps"]["alert"]["body"].as_str().unwrap();
+    assert!(text.starts_with("Sam: Hi! Can you do it by Friday?") && text.ends_with('…') && text.chars().count() < 140, "{text}");
+    assert_eq!((payload["kind"].as_str(), payload["conversation"].as_i64()), (Some("message"), Some(conversation)));
+
+    // Sam's own messages don't reach Sam; Maya's request reaches only Sam's phones (none).
+    let (status, _) = market.ask("POST", &format!("/api/market/conversations/{conversation}/request"), Some(&maya), Some(json!({ "amount": 2_500_000_000u64 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 0);
+
+    // Sam's phone signs in, and hears Maya's next request.
+    let sams_phone = "cd".repeat(32);
+    market.ask("POST", "/api/market/push/register", Some(&sam), Some(json!({ "token": sams_phone, "addresses": [] }))).await;
+    market.ask("POST", &format!("/api/market/conversations/{conversation}/request"), Some(&maya), Some(json!({ "amount": 2_500_000_000u64 }))).await;
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 1);
+    let last: Value = serde_json::from_str(&notebook.0.lock().unwrap().last().unwrap().2).unwrap();
+    assert_eq!(last["aps"]["alert"]["body"], "Maya asks you to pay 2.5 ORN");
+
+    // Registered again signed out, with no wallets: the phone is forgotten.
+    market.ask("POST", "/api/market/push/register", None, Some(json!({ "token": phone, "addresses": [] }))).await;
+    market.ask("POST", &format!("/api/market/conversations/{conversation}/messages"), Some(&sam), Some(json!({ "body": "Ok" }))).await;
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn blocking_a_person_from_their_profile_works_everywhere() {
+    let market = Market::new();
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let (_, posted) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    let listing = posted["listing"]["id"].as_i64().unwrap();
+    let maya_id = posted["listing"]["seller"].as_i64().unwrap();
+    let (_, me) = market.ask("GET", "/api/market/me", Some(&sam), None).await;
+    let sam_id = me["account"]["id"].as_i64().unwrap();
+
+    let (_, profile) = market.ask("GET", &format!("/api/market/profiles/{maya_id}"), Some(&sam), None).await;
+    assert_eq!(profile["blocked"], false);
+    let (_, public) = market.ask("GET", &format!("/api/market/profiles/{maya_id}"), None, None).await;
+    assert!(public.get("blocked").is_none(), "only for someone signed in");
+
+    // Maya blocks Sam from his profile: he can't write, and nothing is made.
+    let (status, _) = market.ask("POST", &format!("/api/market/accounts/{sam_id}/block"), Some(&maya), Some(json!({ "block": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    // Once blocked, he is nobody to her too, until she unblocks him.
+    assert_eq!(market.ask("GET", "/api/market/users/sam", Some(&maya), None).await.0, StatusCode::NOT_FOUND);
+    let (status, body) = market.ask("POST", &format!("/api/market/listings/{listing}/messages"), Some(&sam), Some(json!({ "body": "Hi" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("not taking messages"), "{body}");
+    let (_, list) = market.ask("GET", "/api/market/conversations", Some(&sam), None).await;
+    assert_eq!(list["conversations"].as_array().unwrap().len(), 0, "no empty conversation left behind");
+
+    // Sam blocks Maya: her listings leave his browse, not anyone else's.
+    market.ask("POST", &format!("/api/market/accounts/{maya_id}/block"), Some(&sam), Some(json!({ "block": true }))).await;
+    let (_, browse) = market.ask("GET", "/api/market/listings", Some(&sam), None).await;
+    assert_eq!(browse["listings"].as_array().unwrap().len(), 0);
+    let (_, browse) = market.ask("GET", "/api/market/listings", None, None).await;
+    assert_eq!(browse["listings"].as_array().unwrap().len(), 1);
+
+    // Both unblock: messages flow again.
+    market.ask("POST", &format!("/api/market/accounts/{sam_id}/block"), Some(&maya), Some(json!({ "block": false }))).await;
+    market.ask("POST", &format!("/api/market/accounts/{maya_id}/block"), Some(&sam), Some(json!({ "block": false }))).await;
+    let (status, _) = market.ask("POST", &format!("/api/market/listings/{listing}/messages"), Some(&sam), Some(json!({ "body": "Hi" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = market.ask("POST", &format!("/api/market/accounts/{sam_id}/block"), Some(&sam), Some(json!({ "block": true }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "not yourself");
+}
+
+#[tokio::test]
+async fn two_devices_pass_sealed_bytes_through_a_pairing_mailbox() {
+    use base64::Engine;
+    let market = Market::new();
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let (status, body) = market.ask("POST", "/api/market/pair", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let code = body["code"].as_u64().unwrap();
+    assert!((1..=9999).contains(&code));
+    let slot = |s: &str| format!("/api/market/pair/{code}/{s}");
+
+    // Nothing there yet: keep polling.
+    assert_eq!(market.ask("GET", &slot("a"), None, None).await.0, StatusCode::ACCEPTED);
+    let (status, _) = market.ask("PUT", &slot("a"), None, Some(json!({ "data": b64(b"spake a") }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = market.ask("GET", &slot("a"), None, None).await;
+    assert_eq!((status, body["data"].as_str()), (StatusCode::OK, Some(b64(b"spake a").as_str())));
+    // Write-once.
+    assert_eq!(market.ask("PUT", &slot("a"), None, Some(json!({ "data": b64(b"other") }))).await.0, StatusCode::CONFLICT);
+    // Bad slots, bad data, too much data.
+    assert_eq!(market.ask("PUT", &slot("e"), None, Some(json!({ "data": b64(b"x") }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(market.ask("PUT", &slot("b"), None, Some(json!({ "data": "not base64!" }))).await.0, StatusCode::BAD_REQUEST);
+    let big = vec![7u8; 16 * 1024 + 1];
+    assert_eq!(market.ask("PUT", &slot("d"), None, Some(json!({ "data": b64(&big) }))).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    let full = vec![7u8; 16 * 1024];
+    assert_eq!(market.ask("PUT", &slot("d"), None, Some(json!({ "data": b64(&full) }))).await.0, StatusCode::OK);
+    // An unknown code.
+    let other = if code == 9999 { 1 } else { code + 1 };
+    assert_eq!(market.ask("GET", &format!("/api/market/pair/{other}/a"), None, None).await.0, StatusCode::NOT_FOUND);
+
+    // Closed by a device: gone.
+    assert_eq!(market.ask("DELETE", &format!("/api/market/pair/{code}"), None, None).await.0, StatusCode::OK);
+    assert_eq!(market.ask("GET", &slot("a"), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(market.ask("DELETE", &format!("/api/market/pair/{code}"), None, None).await.0, StatusCode::NOT_FOUND);
+
+    // Ten minutes on, a mailbox lapses by itself.
+    let (_, body) = market.ask("POST", "/api/market/pair", None, None).await;
+    let code = body["code"].as_u64().unwrap();
+    market.app.pairs().age_for_tests(std::time::Duration::from_secs(601));
+    assert_eq!(market.ask("GET", &format!("/api/market/pair/{code}/a"), None, None).await.0, StatusCode::NOT_FOUND);
+
+    // At most 20 codes an hour from one address (two used above).
+    for _ in 0..18 {
+        assert_eq!(market.ask("POST", "/api/market/pair", None, None).await.0, StatusCode::OK);
+    }
+    assert_eq!(market.ask("POST", "/api/market/pair", None, None).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_phone_can_mute_kinds_of_notification() {
+    use orien_market::push::check_once;
+    use orien_market::wallets::Incoming;
+    let payments = Arc::new(Fake::default());
+    *payments.epoch.lock().unwrap() = 30;
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), payments.clone(), MARKET);
+    let market = Market { app: Arc::new(app.unwrap().with_prices(Prices::fixed_for_tests(65_000.0))) };
+    let maya = sign_in_for_tests(&market.app, "Maya");
+    let sam = sign_in_for_tests(&market.app, "Sam");
+    let (phone, wallet) = ("ab".repeat(32), "cd".repeat(32));
+    let id = |hex: &str| orien_crypto::Hash32(hex::decode(hex).unwrap().try_into().unwrap());
+    let register = |mute: Option<Value>| {
+        let mut body = json!({ "token": phone, "addresses": [wallet] });
+        if let Some(mute) = mute {
+            body["mute"] = mute;
+        }
+        body
+    };
+    let notebook = Notebook::default();
+    market.ask("POST", "/api/market/push/register", Some(&maya), Some(register(Some(json!(["market", "received", "nonsense"]))))).await;
+    check_once(&market.app, &notebook).unwrap(); // primes the wallet
+
+    // Muted: a message and a payment are not told.
+    let (_, posted) = market.ask("POST", "/api/market/listings", Some(&maya), Some(logo())).await;
+    let listing = posted["listing"]["id"].as_i64().unwrap();
+    market.ask("POST", &format!("/api/market/listings/{listing}/messages"), Some(&sam), Some(json!({ "body": "Hi" }))).await;
+    payments.payments.lock().unwrap().push((id(&wallet), Incoming { from: id(&"ef".repeat(32)), amount: 5_000_000_000, epoch: 30 }));
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 0);
+
+    // Registered again without the field: nothing muted any more.
+    market.ask("POST", "/api/market/push/register", Some(&maya), Some(register(None))).await;
+    let (_, list) = market.ask("GET", "/api/market/conversations", Some(&sam), None).await;
+    let conversation = list["conversations"][0]["id"].as_i64().unwrap();
+    market.ask("POST", &format!("/api/market/conversations/{conversation}/messages"), Some(&sam), Some(json!({ "body": "Still there?" }))).await;
+    payments.payments.lock().unwrap().push((id(&wallet), Incoming { from: id(&"ef".repeat(32)), amount: 7_000_000_000, epoch: 30 }));
+    assert_eq!(check_once(&market.app, &notebook).unwrap(), 2, "the message and the payment");
+}
+
+#[tokio::test]
+async fn the_review_email_signs_in_with_its_fixed_code_again_and_again() {
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), Arc::new(Fake::default()), MARKET)
+        .unwrap()
+        .with_review("Review@Example.com", "482913\n")
+        .unwrap();
+    let market = Market { app: Arc::new(app) };
+    let finish = |code: &str, name: &str| json!({ "email": "review@example.com", "code": code, "name": name });
+    // The cookie a sign-in sets.
+    let sign_in = |body: Value| {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/market/email/finish")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let router = router(market.app.clone());
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let cookie = response.headers().get(header::SET_COOKIE).map(|c| c.to_str().unwrap().split(';').next().unwrap().split('=').nth(1).unwrap().to_string());
+            (response.status(), cookie)
+        }
+    };
+
+    for round in 0..2 {
+        // No code is made or sent; the fixed one works, a wrong one doesn't.
+        let (status, body) = market.ask("POST", "/api/market/email/start", None, Some(json!({ "email": "review@example.com" }))).await;
+        assert_eq!((status, body["sent"].as_str()), (StatusCode::OK, Some("review@example.com")));
+        assert_eq!(market.ask("POST", "/api/market/email/finish", None, Some(finish("111111", ""))).await.0, StatusCode::BAD_REQUEST);
+        let (status, body) = market.ask("POST", "/api/market/email/finish", None, Some(finish("482913", ""))).await;
+        assert_eq!((status, body["needs_name"].as_bool()), (StatusCode::OK, Some(true)), "round {round}: a fresh account asks for a name");
+        let (status, cookie) = sign_in(finish("482913", "Apple_Review")).await;
+        assert_eq!(status, StatusCode::OK);
+        // The reviewer deletes the account; the next round starts afresh.
+        let token = cookie.unwrap();
+        let (status, body) = market.ask("POST", "/api/market/me/delete", Some(&token), Some(json!({ "confirm": "Apple_Review" }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    // Other emails still need their own emailed code, never the fixed one.
+    market.ask("POST", "/api/market/email/start", None, Some(json!({ "email": "sam@example.com" }))).await;
+    let other = json!({ "email": "sam@example.com", "code": "482913", "name": "" });
+    assert_eq!(market.ask("POST", "/api/market/email/finish", None, Some(other)).await.0, StatusCode::BAD_REQUEST);
+
+    // Guessing stops after ten wrong codes in an hour, even the right one.
+    for _ in 0..8 {
+        market.ask("POST", "/api/market/email/finish", None, Some(finish("000000", ""))).await;
+    }
+    let (status, body) = market.ask("POST", "/api/market/email/finish", None, Some(finish("482913", ""))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("too many"), "{body}");
+}
+
+#[tokio::test]
+async fn solana_devnet_profile_link_round_trip() {
+    use orien_swap::solana;
+    let market = Market::new();
+    let token = sign_in_for_tests(&market.app, "Maya");
+    let orn = verified_wallet(&market, &token).await;
+    let (_, me) = market.ask("GET", "/api/market/me", Some(&token), None).await;
+    let account = me["account"]["id"].as_i64().unwrap();
+    let signer = solana::Keypair::random();
+    let link = json!({ "account":account, "orn":orn, "sol":solana::text(&signer.pubkey()) });
+    let root = "/api/market/me/wallet/sol-devnet";
+    let challenge = format!("{root}/challenge");
+    assert_eq!(market.ask("POST", &challenge, None, Some(link.clone())).await.0, StatusCode::UNAUTHORIZED);
+    let (status, reply) = market.ask("POST", &challenge, Some(&token), Some(link.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut nonce = [0; 32];
+    hex::decode_to_slice(reply["nonce"].as_str().unwrap(), &mut nonce).unwrap();
+    let mut signed = link.clone();
+    signed["signature"] = json!(hex::encode(solana::profile::sign(&signer, "https://orien.network", account, &orn, &nonce)));
+    let (status, reply) = market.ask("POST", &format!("{root}/confirm"), Some(&token), Some(signed)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let profile = format!("/api/market/profiles/{account}");
+    let (_, data) = market.ask("GET", &profile, None, None).await;
+    assert_eq!(data["wallets"][0]["solana_devnet"], link["sol"]);
+    let (_, personal) = market.ask("GET", "/api/market/me/wallet", Some(&token), None).await;
+    assert_eq!(personal["wallets"][0]["solana_devnet"], link["sol"]);
+    assert_eq!(market.ask("DELETE", root, Some(&token), Some(link)).await.0, StatusCode::OK);
+    let (_, data) = market.ask("GET", &profile, None, None).await;
+    assert!(data["wallets"][0].get("solana_devnet").is_none());
+    assert_eq!(data["wallets"][0]["address"], orn);
+}
+
+#[tokio::test]
+async fn book_orders_fill_in_parts_settle_each_part_and_never_leak_secrets() {
+    use orien_market::books::{FakeBookChain, settle_once};
+    use orien_swap::book::{BookAccount, BookTerms, MIN_PART, Secrets};
+    use orien_swap::solana;
+
+    const ORN: u64 = 1_000_000_000;
+    const SOL: u64 = 1_000_000_000;
+    let now_unix = 1_800_000_000i64;
+    let payments = Arc::new(Fake::default());
+    *payments.epoch.lock().unwrap() = 300;
+    let filler = [0x99u8; 32];
+    let chain = Arc::new(FakeBookChain::new(now_unix, filler));
+    let app = App::new(Store::in_memory().unwrap(), folder(), "https://orien.network", true, Mailer::log_only(), Screener::off(), payments.clone(), MARKET)
+        .unwrap()
+        .with_prices(Prices::fixed_for_tests(65_000.0))
+        .with_book_chain(chain.clone())
+        .with_max_order_lamports(5 * SOL);
+    let market = Market { app: Arc::new(app) };
+    let sam = sign_in_for_tests(&market.app, "Sam"); // buyer
+    let maya = sign_in_for_tests(&market.app, "Maya"); // seller
+    let ivy = sign_in_for_tests(&market.app, "Ivy"); // a seller who never locks
+
+    let secrets: Vec<[u8; 32]> = (0..64u8).map(|i| [i ^ 0x5a; 32]).collect();
+    let secret_hex: Vec<String> = secrets.iter().map(hex::encode).collect();
+    let tree = Secrets::from_secrets(&secrets).unwrap();
+    let buyer_orien = [0xabu8; 32];
+    let buyer_orien_id = orien_crypto::Hash32(buyer_orien);
+    let seller_orien = [0xcdu8; 32];
+    let seller_orien_id = orien_crypto::Hash32(seller_orien);
+    let (order_pk, buyer_sol, seller_sol, ivy_sol) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32], [0x44u8; 32]);
+    let order_pubkey = solana::text(&order_pk);
+    let leaked = |body: &Value| secret_hex.iter().any(|s| body.to_string().contains(s.as_str()));
+
+    // 1,000 ORN for 0.5 SOL.
+    let acct = BookAccount {
+        terms: BookTerms {
+            root: tree.root(),
+            buyer: buyer_sol,
+            authority: buyer_sol,
+            filler,
+            buyer_orien,
+            orn_total: 1000 * ORN,
+            lamports_total: SOL / 2,
+            expiry: now_unix + 7 * 24 * 3600,
+            max_fill_window: 4 * 3600,
+            min_part: MIN_PART,
+        },
+        orn_left: 1000 * ORN,
+        lamports_left: SOL / 2,
+        used: 0,
+        parts: Vec::new(),
+    };
+    chain.orders.lock().unwrap().insert(order_pk, acct.clone());
+
+    // Someone else's secrets, or an order another server fills: refused.
+    let wrong: Vec<String> = (0..64u8).map(|i| hex::encode([i; 32])).collect();
+    let (status, _) = market.ask("POST", "/api/market/books", Some(&sam), Some(json!({ "order_pubkey": order_pubkey, "secrets": wrong }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong secrets refused");
+    let other_pk = [0x55u8; 32];
+    let mut other = acct.clone();
+    other.terms.filler = [0x01u8; 32];
+    chain.orders.lock().unwrap().insert(other_pk, other);
+    let (status, _) = market.ask("POST", "/api/market/books", Some(&sam), Some(json!({ "order_pubkey": solana::text(&other_pk), "secrets": secret_hex }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "another filler refused");
+
+    let (status, created) = market.ask("POST", "/api/market/books", Some(&sam), Some(json!({ "order_pubkey": order_pubkey, "secrets": secret_hex }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(!leaked(&created));
+    let order_id = created["order"]["id"].as_i64().unwrap();
+
+    let (_, board) = market.ask("GET", "/api/market/swaps?coins=sol&sides=sell,buy", None, None).await;
+    assert!(!leaked(&board));
+    assert_eq!(board["book_filler"], solana::text(&filler));
+    let bid = &board["offers"][0];
+    assert_eq!((bid["id"].as_i64(), bid["book"].as_bool(), bid["orn"].as_u64()), (Some(order_id), Some(true), Some(1000 * ORN)));
+
+    // Maya sells 400 of the 1,000.
+    let (status, res) = market
+        .ask("POST", &format!("/api/market/books/{order_id}/reserve"), Some(&maya), Some(json!({ "seller_sol": solana::text(&seller_sol), "wallet": hex::encode(seller_orien), "orn": 400 * ORN })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert!(!leaked(&res));
+    let part = res["part"]["id"].as_i64().unwrap();
+    let hash: [u8; 32] = hex::decode(res["part"]["hash"].as_str().unwrap()).unwrap().try_into().unwrap();
+    assert_eq!(res["part"]["lamports"].as_u64(), Some(SOL / 5));
+    assert_eq!(chain.orders.lock().unwrap()[&order_pk].orn_left, 600 * ORN);
+
+    // Reported before any ORN are locked, or locked short: refused, no secret used.
+    let fill = json!({ "lock_from": hex::encode(seller_orien), "lock_seq": 7 });
+    let (status, _) = market.ask("POST", &format!("/api/market/books/parts/{part}/fill"), Some(&maya), Some(fill.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    payments.locks.lock().unwrap().push((seller_orien_id, 7, orien_ledger::Escrow { to: buyer_orien_id, amount: 300 * ORN, hash, until: 305 }));
+    let (status, _) = market.ask("POST", &format!("/api/market/books/parts/{part}/fill"), Some(&maya), Some(fill)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "short lock refused");
+    let _ = settle_once(&market.app).unwrap();
+    assert!(chain.paid.lock().unwrap().is_empty() && payments.claimed_locks.lock().unwrap().is_empty());
+    // Someone else can't report Maya's part.
+    let fill = json!({ "lock_from": hex::encode(seller_orien), "lock_seq": 8 });
+    let (status, _) = market.ask("POST", &format!("/api/market/books/parts/{part}/fill"), Some(&ivy), Some(fill.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The exact lock: the buyer gets the ORN, Maya the SOL.
+    payments.locks.lock().unwrap().push((seller_orien_id, 8, orien_ledger::Escrow { to: buyer_orien_id, amount: 400 * ORN, hash, until: 305 }));
+    let (status, body) = market.ask("POST", &format!("/api/market/books/parts/{part}/fill"), Some(&maya), Some(fill)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let _ = settle_once(&market.app).unwrap();
+    assert_eq!(payments.claimed_locks.lock().unwrap().len(), 1);
+    assert_eq!(chain.paid.lock().unwrap().as_slice(), &[(order_pk, seller_sol, SOL / 5)]);
+
+    // Ivy takes 200 and never locks: after the part's time it goes back.
+    let (status, res) = market
+        .ask("POST", &format!("/api/market/books/{order_id}/reserve"), Some(&ivy), Some(json!({ "seller_sol": solana::text(&ivy_sol), "wallet": hex::encode([0xeeu8; 32]), "orn": 200 * ORN })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let ivy_part = res["part"]["id"].as_i64().unwrap();
+    *chain.clock.lock().unwrap() = now_unix + 4 * 3600 + 1;
+    let _ = settle_once(&market.app).unwrap();
+    let _ = settle_once(&market.app).unwrap();
+    assert_eq!(chain.released.lock().unwrap().len(), 1);
+    assert_eq!(store_for_tests(&market.app, |s| s.book_part(ivy_part).unwrap().unwrap().state), "released");
+    let (_, board) = market.ask("GET", "/api/market/swaps?coins=sol&sides=buy", None, None).await;
+    assert_eq!(board["offers"][0]["orn"].as_u64(), Some(600 * ORN));
+
+    // Maya sells the rest: a new secret, and the order closes.
+    let (status, res) = market
+        .ask("POST", &format!("/api/market/books/{order_id}/reserve"), Some(&maya), Some(json!({ "seller_sol": solana::text(&seller_sol), "wallet": hex::encode(seller_orien), "orn": 600 * ORN })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let last = res["part"]["id"].as_i64().unwrap();
+    let hash2: [u8; 32] = hex::decode(res["part"]["hash"].as_str().unwrap()).unwrap().try_into().unwrap();
+    assert_ne!(hash2, hash, "a new secret for each part");
+    payments.locks.lock().unwrap().push((seller_orien_id, 9, orien_ledger::Escrow { to: buyer_orien_id, amount: 600 * ORN, hash: hash2, until: 305 }));
+    let (status, _) = market.ask("POST", &format!("/api/market/books/parts/{last}/fill"), Some(&maya), Some(json!({ "lock_from": hex::encode(seller_orien), "lock_seq": 9 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = settle_once(&market.app).unwrap();
+    let _ = settle_once(&market.app).unwrap();
+    let paid: u64 = chain.paid.lock().unwrap().iter().map(|p| p.2).sum();
+    assert_eq!(paid, SOL / 2, "the parts add up to the order");
+    assert!(!chain.orders.lock().unwrap().contains_key(&order_pk));
+
+    let (_, mine) = market.ask("GET", "/api/market/books/mine", Some(&sam), None).await;
+    assert!(!leaked(&mine));
+    assert_eq!(mine["orders"][0]["state"], "done");
+    let (_, theirs) = market.ask("GET", "/api/market/books/mine", Some(&maya), None).await;
+    assert!(theirs["parts"].as_array().unwrap().iter().all(|p| p["state"] == "done"));
+
+    // Each finished part is a trade in the history.
+    store_for_tests(&market.app, |s| {
+        for id in [part, last] {
+            s.price_book_part(id, 10.0).unwrap();
+        }
+    });
+    let (_, history) = market.ask("GET", "/api/market/swaps/history", None, None).await;
+    assert_eq!(history["swaps"].as_array().unwrap().len(), 2);
+}
+
+/// A small PNG, as base64, standing in for a screenshot.
+fn screenshot() -> String {
+    use base64::Engine;
+    let mut png = Vec::new();
+    image::RgbImage::from_fn(64, 40, |x, y| image::Rgb([x as u8 * 4, y as u8 * 6, 90]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+fn problem_report(shots: Vec<String>) -> Value {
+    json!({
+        "where": "send",
+        "what": "The Send button stays grey.",
+        "app": { "version": "1.9.39", "system": "macOS" },
+        "screenshots": shots,
+    })
+}
+
+/// The dashboard's answer to GET `path`, as its own Tailscale login sees it.
+async fn dashboard(market: &Market, path: &str) -> (StatusCode, Vec<u8>) {
+    let request = Request::builder().uri(path).header("tailscale-user-login", "founder@example.com").body(Body::empty()).unwrap();
+    let response = orien_market::admin::admin_router(market.app.clone(), orien_market::admin::Admins(Vec::new()), None)
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    (status, response.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+async fn reports_on_dashboard(market: &Market) -> Vec<Value> {
+    let (status, bytes) = dashboard(market, "/api/admin/app-reports").await;
+    assert_eq!(status, StatusCode::OK);
+    serde_json::from_slice::<Value>(&bytes).unwrap()["reports"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_problem_report_keeps_its_checked_screenshots_out_of_public_pictures() {
+    let market = Market::new();
+    let (status, answer) = market.ask("POST", "/api/market/app-reports", None, Some(problem_report(vec![screenshot(), screenshot()]))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let kept = reports_on_dashboard(&market).await;
+    let names: Vec<String> = serde_json::from_value(kept[0]["screenshots"].clone()).unwrap();
+    assert_eq!(names.len(), 2);
+    // The dashboard shows them, as plain JPEGs...
+    let (status, bytes) = dashboard(&market, &format!("/api/admin/app-reports/shots/{}", names[0])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.starts_with(&[0xFF, 0xD8]), "a JPEG");
+    // ...but they are never served with the public pictures.
+    let (status, _) = market.ask("GET", &format!("/api/market/images/{}", names[0]), None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Not a picture: refused in plain words, and nothing is kept.
+    let (status, answer) = market.ask("POST", "/api/market/app-reports", None, Some(problem_report(vec!["bm90IGEgcGljdHVyZQ==".into()]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(answer["error"].as_str().unwrap().contains("picture"), "{answer}");
+    assert_eq!(reports_on_dashboard(&market).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_screenshot_the_checker_refuses_stops_the_report() {
+    // This checker refuses anything about a bug report: every screenshot.
+    let market = Market::screened("bug report");
+    let (status, answer) = market.ask("POST", "/api/market/app-reports", None, Some(problem_report(vec![screenshot()]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("this screenshot cannot be sent"), "{answer}");
+    assert!(reports_on_dashboard(&market).await.is_empty());
+    // Without screenshots the same report goes through.
+    let (status, _) = market.ask("POST", "/api/market/app-reports", None, Some(problem_report(vec![]))).await;
+    assert_eq!(status, StatusCode::OK);
+}
